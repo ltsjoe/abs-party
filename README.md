@@ -1,54 +1,132 @@
 # abs-party
 
-Synchronized audiobook listening for Audiobookshelf. Multiple people listen to the same book, or the same podcast episode, in real time: one person controls play, pause, seek, and speed; everyone else follows automatically. Books with chapters get a chapter list to jump around in.
+Listen to an audiobook, or a podcast episode, together on a shared [Audiobookshelf](https://www.audiobookshelf.org/) instance. One person (the host) opens a room with a book or an episode, others join by link or room code, and playback stays in sync for everyone. Books with chapters get a chapter list to jump around in.
 
-Each listener streams audio directly from their own Audiobookshelf account and their progress is saved there independently. The party server is a lightweight sync bus only but proxies requests to avoid CORS issues.
+This fork adds SAML single sign-on, podcast episodes, chapters, and rooms that survive phones dropping their connection. See [Podcast libraries](#podcast-libraries), [Phones and dropped connections](#phones-and-dropped-connections) and [SAML sign-in](#saml-sign-in).
 
+## Running
+
+### Docker
+
+```sh
+docker run -d --name abs-party --restart unless-stopped -p 3456:3456 \
+  -e ABS_BASE_URL=https://abs.example.com \
+  0xpr03/abs-party:latest
+```
+
+Or with compose:
+
+```yaml
+services:
+  abs-party:
+    image: 0xpr03/abs-party:latest
+    ports:
+      - "3456:3456"
+    environment:
+      - ABS_BASE_URL=https://abs.example.com
+    restart: unless-stopped
+```
+
+- Open `http://<host>:3456`, behind your HTTPS reverse proxy.
+- Images: `0xpr03/abs-party` (Docker Hub), `ghcr.io/0xpr03/abs-party`; amd64 + arm64.
+- Tags: `latest` (main), `<version>` (releases), `sha-<commit>`.
+- Those images are upstream's and don't have this fork's additions. Build this fork from source (below).
+
+### Configuration
+
+| Variable | Default | |
+|---|---|---|
+| `ABS_BASE_URL` | `http://localhost:13378` | Your ABS instance, no trailing slash (**required**) |
+| `BIND` / `PORT` | `0.0.0.0:3456` | Listen address, or just the port |
+| `STATIC_DIR` | `./static` | Built SPA |
+| `RUST_LOG` | | e.g. `abs_party=info` |
+| `CORS_ORIGIN` | | Only if the SPA is served from a different origin |
+| `SEAT_HOLD_SECS` | `120` | How long a dropped connection's seat is held for the person to come back. `0`: a dropped connection leaves the room at once |
+| `ROOM_HOLD_MINUTES` | `30` | How long a room nobody is in is kept before it closes. `0`: it closes as soon as it is empty |
+| `SYNC_INTERVAL_SECS` | `10` | How often a playing room sends everyone its position, so pages that drifted catch up (see [Staying in step](#staying-in-step)). `0`: never |
+| `LOCAL_LOGIN` | `1` | `0` turns off the ABS username/password and API key sign-in. Needs SAML configured |
+| `SAML_IDP_METADATA_URL` / `SAML_IDP_METADATA_FILE` | | IdP metadata. Setting either one turns on SAML sign-in |
+| `PUBLIC_URL` | | With SAML: public `https://` URL of this server, no trailing slash |
+| `ABS_ADMIN_API_KEY` / `ABS_ADMIN_API_KEY_FILE` | | With SAML: API key of an ABS admin user, used to mint per-user keys |
+| `SAML_USERNAME_ATTRIBUTE` | Authentik's username attribute | SAML attribute holding the ABS username, or `NameID` |
+| `SAML_SP_ENTITY_ID` | `$PUBLIC_URL/auth/saml/metadata` | SP entity ID; the IdP's audience must match it |
+| `SSO_KEY_TTL_HOURS` | `2160` (90 days) | Lifetime of the ABS key minted for each SAML sign-in. The page swaps it for a fresh one on any day it is used, so only a sign-in left unused this long runs out |
+| `SAML_LOGIN_LABEL` | `Sign in with single sign-on` | Text of the sign-in button |
+| `BYPASS_AUTH` | `0` | Tests only, never in production |
+
+Copy `abs-party.env.example` and edit it before deploying.
+
+### From source
+
+Development:
+
+```sh
+cd server && cargo run                    # Rust 1.85+
+cd client && npm install && npm run dev   # http://localhost:5173, proxies /api and /ws to :3456
+```
+
+Tests: `cargo test` in `server/`, `npm test` in `client/`.
+
+The server links libxml2, xmlsec1 (OpenSSL backend) and libltdl for SAML, and needs libclang to build; on Debian: `apt install pkg-config libclang-dev libxml2-dev libxmlsec1-dev libssl-dev libltdl-dev`. The Dockerfile does this.
+
+Docker image from source (`docker-compose.yml` builds locally; set `ABS_BASE_URL` in `.env`):
+
+```sh
+docker compose up -d --build
+```
+
+lima/nerdctl (`down` is required, `up` alone keeps the old container):
+
+```sh
+lima nerdctl compose down
+lima nerdctl compose build --no-cache
+lima nerdctl compose up -d
+```
+
+systemd: build `server/` (`cargo build --release`) and `client/` (`npm run build`, outputs to `server/static`), copy both to `/opt/abs-party`, then:
+
+```sh
+sudo useradd -r -s /sbin/nologin abs-party
+sudo mkdir -p /etc/abs-party
+sudo cp abs-party.env.example /etc/abs-party/env   # edit ABS_BASE_URL
+sudo cp abs-party.service /etc/systemd/system/
+sudo systemctl enable --now abs-party
+```
 
 ## How it works
 
-Users authenticate with their Audiobookshelf credentials (username/password or API key). The host creates a room and picks a book from a searchable library browser. Guests join by room code or invite link. The host's playback controls are broadcast over WebSocket to all participants, who each have their own ABS playback session open.
+- **Log in with your ABS account.** The party server forwards the login to ABS, or signs you in through SAML; there are no separate accounts.
+- **Everyone streams from ABS themselves.** Each listener has their own ABS playback session, so progress is saved to their own account. The party server never touches audio.
+- **The party server is a sync bus.** A WebSocket per listener relays play/pause/seek; play waits until everyone has buffered, and each listener corrects itself if it drifts more than 2.5s from the room.
+- **ABS API calls go through a reverse proxy** (`/api/abs-proxy/*`) to avoid CORS. Only an allowlist of read and playback-session endpoints is forwarded.
+- **Safety bookmarks:** when you open a room, your own ABS position is saved as a bookmark (`pre_party_<datetime>`); clicking Leave saves another (`leave_<datetime>`). The room sidebar lists your bookmarks for the book; clicking one seeks everyone there.
+- **Who controls playback:** by default *everyone* in the room can play, pause and seek, and it applies to all listeners. The host can restrict this to themselves.
+- **The host** is whoever created the room. If they leave or lose their connection, the longest-present listener becomes host until the person who opened the room is back; they get host back.
+- **Room settings** (only the host can change them; set when creating the room, toggleable in the room; your last choice is remembered for your next room):
 
-An invite link opened while signed out goes to the sign-in page ("Sign in to join the room you were invited to") and, once signed in, straight on to the room. The same happens when a stored sign-in has stopped working: the page checks it when it loads, and again when it joins a room, and if ABS refuses it the page signs out, says so, and returns to the room after the new sign-in.
+  | Setting | Default | |
+  |---|---|---|
+  | Only host controls playback | off | Guests can't play, pause or seek |
+  | Pause on join / leave | on | A join pauses everyone until the newcomer has loaded and buffered, then playback resumes on its own. A leave pauses. When off, playback continues and newcomers catch up on their own |
+- **Rooms live in memory.** A room nobody is in is kept for 30 minutes, then closes. No database.
+- **Invite links work signed out.** A link opened while signed out goes to the sign-in page ("Sign in to join the room you were invited to") and, once signed in, straight on to the room. The same happens when a stored sign-in has stopped working: the page checks it when it loads, and again when it joins a room, and if ABS refuses it the page signs out, says so, and returns to the room after the new sign-in.
 
-Before joining, each participant's current position is saved as an ABS bookmark (`pre_party_<datetime>`), so they can return to exactly where they were if the session moves their progress.
+Stack: Rust (axum) server that also serves the Vue 3 SPA. See [ARCHITECTURE.md](ARCHITECTURE.md) for internals.
 
-Rooms are in-memory and ephemeral -- they disappear when the last participant leaves.
-
-
-## Stack
-
-- Backend: Rust (axum 0.7, tokio), single binary
-- Frontend: Vue 3 + Vite SPA, served as static files from the same binary
-- No database
-
-
-## Book picker
-
-When creating a room the host browses their ABS library. The picker supports:
-
-- **Sort** by last listened, title (A–Z), or date added
-- **Search** by title or author — uses the ABS server-side search API so results are not limited to the first page of items
-- **Pagination** for browsed (non-search) results
-
-Switching sort mode and typing in the search box are coordinated: the active sort applies to search results, and changing the sort re-runs the current search query.
-
-### Podcast libraries
+## Podcast libraries
 
 In a podcast library the host picks one **episode**, and the room plays that episode (ABS's `POST /api/items/:id/play/:episodeId`). Two ways to find it:
 
 - **All podcasts**: the library's podcasts (sort by title or date added, search by title). Pick one to see its episodes, newest first, marked `Finished` or with how much you've played, and filter them by title.
 - **Latest episodes**: the newest episodes across every podcast in the library, like ABS's own podcast home page. ABS leaves out episodes you've finished.
 
-ABS keeps progress per episode, so each listener's progress for that episode is saved as usual.
+ABS keeps progress per episode, so each listener's progress for that episode is saved as usual, and a new room starts at the host's progress in that episode. The server checks the episode is one of the podcast's and takes its title from ABS.
 
 **Bookmarks in an episode room.** ABS bookmarks belong to a library item and have no episode field, and a whole podcast is one library item. So an episode room saves its bookmarks (`pre_party_…`, `leave_…` and your own) on the podcast with the episode's title in front, `[Episode title] my note`, and lists only the ones named for its own episode. Two limits follow from how ABS stores them: no bookmark is saved at exactly 0:00 in an episode (ABS treats two bookmarks on one item at the same second as one, and every episode starts at 0:00), and two episodes of one podcast with the very same title share their bookmarks. ABS's own web player hides bookmarks for podcasts, so look for them in the party room.
-
 
 ## Chapters
 
 When the book (or episode) has two or more chapters, the room shows the chapter playing, ⏮ / ⏭ buttons beside -10s / +10s, and a list of all chapters with the current one marked. Picking a chapter seeks there and takes the room along, the same as dragging the progress bar. ⏮ goes back to the start of the chapter playing, or to the chapter before when pressed in the first 3 seconds of one. The chapters come from the ABS playback session (`chapters` in `POST /api/items/:id/play`), so they are whatever ABS shows for the book.
-
 
 ## Phones and dropped connections
 
@@ -62,58 +140,34 @@ Phones close the connection whenever the browser goes to the background, for exa
 
 The page reconnects when you come back to it, and it opens a fresh connection when the old one stops answering pings for 15 seconds. That happens when a phone moves between Wi-Fi and mobile data and the browser hasn't noticed the old connection is dead.
 
-If Audiobookshelf can't be reached for a moment when a page joins or comes back (it's restarting, or the server's DNS hiccups), the page says "Audiobookshelf could not be reached. Trying again…" and asks again after 5, 10, 20, then every 30 seconds, until it gets in. Your sign-in is kept. The server gives each of those checks 10 seconds before it counts Audiobookshelf as unreachable.
+If Audiobookshelf can't be reached for a moment when a page joins or comes back (it's restarting, or the server's DNS hiccups), the page says "Audiobookshelf could not be reached. Trying again…" and asks again after 5, 10, 20, then every 30 seconds, until it gets in. Your sign-in is kept. The server gives each of those checks 10 seconds before it counts Audiobookshelf as unreachable. The same goes for the host's page reopening its room, when the server has to look the book up in ABS again.
+
+On a phone, "Keep screen on" (in the room's sidebar, on by default there) keeps the browser from being put to sleep, which is what drops the connection in the first place.
 
 ## Staying in step
 
-Play, pause and seek line everyone up. To keep them lined up, the server tells every playing room where its clock says the book is, every 10 seconds (`SYNC_INTERVAL_SECS`). A page more than 2.5 seconds off seeks there and notes "Desync detected — correcting…". That catches a phone that stalled on a slow connection or lost time moving on to the book's next audio file. A page whose audio is paused (between two files, at the end of the book, or paused from the phone's lock screen) is left alone.
+Play, pause and seek line everyone up. Each page also keeps a clock of where the room should be and checks itself against it every 2 seconds; a page more than 2.5 seconds off seeks there and notes "Desync detected — correcting…". That catches a phone that stalled on a slow connection or lost time moving on to the book's next audio file. A page whose audio is paused (between two files, at the end of the book, or paused from the phone's lock screen) is left alone.
+
+So that clock can't wander off on its own, the server tells every playing room where its own clock says the book is, every 10 seconds (`SYNC_INTERVAL_SECS`), and each page resets its clock to that. A page that missed a message, or whose timers the phone slowed down, still ends up where the others are.
 
 A page that joins or comes back plays at the room's speed, and keeps it across a multi-file book's file changes.
 
-
 ## Security notes
 
-All ABS REST calls from the browser go through the `/api/abs-proxy/*` route on the party server rather than directly to ABS. This avoids CORS issues and lets the server enforce an allowlist of permitted endpoints. Only read and session-management calls are forwarded; write/delete/admin paths are blocked. A path with `..` in it, or a `%` left after decoding (double-encoded dots such as `%252e%252e` would otherwise turn back into `..` on the way to ABS), is refused.
+All ABS REST calls from the browser go through the `/api/abs-proxy/*` route on the party server rather than directly to ABS. This avoids CORS issues and lets the server enforce an allowlist of permitted endpoints: its route table (`server/src/proxy.rs`) is the allowlist, and every path segment must be letters, digits, `-` or `_`, so `..` and percent-encoded tricks such as `%252e%252e` are refused. ABS's `GET /api/me/progress/:id/remove-from-continue-listening` changes your shelf despite being a GET; it looks like an episode's progress to the route table, so it is refused by name.
 
-A room's item, library and episode ids come from its host and end up in every guest's relay calls, so `create_room` refuses any id that isn't a plain ABS id (letters, digits, `-` and `_`, up to 64 characters).
+A room's item and episode ids come from its host and end up in every guest's relay calls. So `create_room` takes only a UUID for the item, only a plain ABS id (letters, digits, `-` and `_`, up to 64 characters) for the episode, and only an episode ABS lists for that podcast. The title, author and start position come from ABS, never from the page.
 
 Display names are taken from the ABS username and cannot be overridden. A room holds one seat per ABS username: joining again as the same user takes that seat over (see above), since ABS has already vouched that it is the same person.
-
-
-## Environment variables
-
-| Variable | Required | Default | Description |
-|---|---|---|---|
-| `ABS_BASE_URL` | yes | `http://localhost:13378` | Base URL of your ABS instance, no trailing slash |
-| `BIND` | no | `0.0.0.0:3456` | TCP address to listen on |
-| `PORT` | no | -- | Alternative to BIND; sets port on `0.0.0.0` |
-| `STATIC_DIR` | no | `./static` | Path to compiled Vue SPA files |
-| `CORS_ORIGIN` | no | -- | Allowed cross-origin (e.g. `http://localhost:5173` for Vite dev). Omit in production. |
-| `RUST_LOG` | no | -- | Log filter (e.g. `abs_party=info`) |
-| `SEAT_HOLD_SECS` | no | `120` | How long a dropped connection's seat is held for the person to come back. `0`: a dropped connection leaves the room at once. |
-| `ROOM_HOLD_MINUTES` | no | `30` | How long a room nobody is in is kept before it closes. `0`: it closes as soon as it is empty. |
-| `SYNC_INTERVAL_SECS` | no | `10` | How often a playing room sends everyone its position, so pages that drifted catch up (see *Staying in step*). `0`: never. |
-| `BYPASS_AUTH` | no | `0` | Set to `1` to skip ABS token validation. Never use in production. |
-| `LOCAL_LOGIN` | no | `1` | Set to `0` to turn off the ABS username/password and API key sign-in. Needs SAML configured. |
-| `SAML_IDP_METADATA_URL` / `SAML_IDP_METADATA_FILE` | no | -- | IdP metadata. Setting either one turns on SAML sign-in (see below). |
-| `PUBLIC_URL` | with SAML | -- | Public `https://` URL of this server, no trailing slash. |
-| `ABS_ADMIN_API_KEY` / `ABS_ADMIN_API_KEY_FILE` | with SAML | -- | API key of an ABS admin user, used to mint per-user keys. |
-| `SAML_USERNAME_ATTRIBUTE` | no | Authentik's username attribute | SAML attribute holding the ABS username, or `NameID`. |
-| `SAML_SP_ENTITY_ID` | no | `$PUBLIC_URL/auth/saml/metadata` | SP entity ID; the IdP's audience must match it. |
-| `SSO_KEY_TTL_HOURS` | no | `2160` (90 days) | Lifetime of the ABS key minted for each SAML sign-in. The page swaps it for a fresh one on any day it is used, so only a sign-in left unused this long runs out. |
-| `SAML_LOGIN_LABEL` | no | `Sign in with single sign-on` | Text of the sign-in button. |
-
-Copy `abs-party.env.example` and edit it before deploying.
-
 
 ## SAML sign-in
 
 Optional single sign-on through a SAML identity provider, written for
 [Authentik](https://goauthentik.io/); any SAML 2.0 IdP that signs its assertions
 should work. The test suite runs the full flow against a signing test IdP and a mock
-ABS; it has not yet been tried against a live Authentik.
+ABS.
 
-### How it works
+### How SAML sign-in works
 
 Listeners still need their own ABS account, and each one still streams from and
 saves progress to that account. SAML only replaces typing the ABS password:
@@ -183,108 +237,3 @@ signatures with SHA-256/384/512 only, so SHA-1 is refused.
    plus `PUBLIC_URL` and `ABS_ADMIN_API_KEY_FILE`. The metadata is read once at
    startup, so restart the server after rotating the Authentik certificate.
 4. Once SSO works, `LOCAL_LOGIN=0` hides the password form.
-
-Building from source needs libxml2, xmlsec1 (OpenSSL backend), libltdl and libclang;
-on Debian: `apt install pkg-config libclang-dev libxml2-dev libxmlsec1-dev libssl-dev libltdl-dev`.
-The Dockerfile does this.
-
-
-## Docker with lima/nerdctl
-
-Build and start:
-
-```sh
-lima nerdctl compose down
-lima nerdctl compose build --no-cache
-lima nerdctl compose up -d
-lima nerdctl compose logs -f
-```
-
-The `down` step is required. Running `up` without it reuses the old container and silently ignores the new image.
-
-`--no-cache` is needed when source files have changed between builds.
-
-To set the ABS URL, either edit `docker-compose.yml` directly or create a `.env` file next to it:
-
-```
-ABS_BASE_URL=https://your-abs-instance.example.com
-```
-
-
-## Systemd (binary deployment)
-
-Build the binary and Vue SPA manually, then install:
-
-```sh
-sudo useradd -r -s /sbin/nologin abs-party
-sudo mkdir -p /opt/abs-party/static /etc/abs-party
-sudo cp abs-party abs-party.env.example /opt/abs-party/
-sudo cp abs-party.service /etc/systemd/system/
-sudo cp abs-party.env.example /etc/abs-party/env
-# edit /etc/abs-party/env
-sudo systemctl daemon-reload
-sudo systemctl enable --now abs-party
-```
-
-Logs: `journalctl -u abs-party -f`
-
-
-## Development
-
-Backend (requires Rust 1.85+):
-
-```sh
-cd server
-cargo run
-# or
-cargo test
-```
-
-Frontend (runs on port 5173, proxies API calls to the backend on 3456):
-
-```sh
-cd client
-npm install
-npm run dev
-```
-
-Set `CORS_ORIGIN=http://localhost:5173` in the backend environment when running both separately.
-
-
-## WebSocket protocol
-
-The browser connects to `GET /ws`. All messages are JSON with a `type` field.
-
-Client to server:
-
-```
-{ "type": "create_room", "abs_token": "...", "item_id": "...", "item_title": "...", "item_author": "...", "library_id": "...", "episode_id": "..." }
-{ "type": "join",        "abs_token": "...", "room_id": "abc12345" }
-{ "type": "play",        "position": 1234.5 }
-{ "type": "pause",       "position": 1234.5 }
-{ "type": "seek",        "position": 1234.5 }
-{ "type": "speed",       "rate": 1.25 }
-{ "type": "ping",        "sent_at": 1719000000000 }
-```
-
-Server to client:
-
-```
-{ "type": "room_state",        "room_id": "...", "item": {...}, "position": 0.0, "playing": false, "speed": 1.0, "participants": [...] }
-{ "type": "play",              "position": 1234.5, "host_time": 1719000000000 }
-{ "type": "pause",             "position": 1234.5 }
-{ "type": "seek",              "position": 1234.5 }
-{ "type": "speed",             "rate": 1.25 }
-{ "type": "participant_joined","name": "alice" }
-{ "type": "participant_left",  "name": "alice" }
-{ "type": "host_changed",      "name": "alice" }
-{ "type": "pong",              "sent_at": 1719000000000 }
-{ "type": "error",             "message": "..." }
-{ "type": "auth_failed",       "message": "..." }
-```
-
-Only the host (room creator, or whoever took over after the host left) may send play/pause/seek/speed. Guest attempts are silently dropped by the server.
-
-`auth_failed` means ABS refused the `abs_token` sent with `join` / `create_room` (it ran out or was deleted); the page signs out and asks for a fresh sign-in. When ABS can't be reached at all the server sends a plain `error` instead, since the sign-in may still be fine.
-
-`episode_id` is only sent for a podcast episode; leave it out (or `null`) for a book. Then `item_title` is the episode's title and `item_author` the podcast's. The `item` in `room_state` carries the same `episode_id`, so guests open the same episode.

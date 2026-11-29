@@ -22,6 +22,7 @@ vi.mock('../composables/useAudioCues.js', () => ({
 vi.mock('../api/abs.js', () => ({ getBookmarks: async () => [], createBookmark: async () => {} }))
 
 import Room from './Room.vue'
+import { DEFAULT_ROOM_SETTINGS } from '../utils/roomSettings.js'
 
 class FakeWebSocket {
   static CONNECTING = 0
@@ -66,9 +67,11 @@ function makePlayer() {
     duration: ref(600),
     volume: ref(1),
     isPlaying: ref(false),
+    blocked: ref(false),
     preJoinBookmarkSaved: ref(false),
     chapters: ref([]),
-    audio: { addEventListener: vi.fn(), removeEventListener: vi.fn() },
+    // Loaded and ready: whenPlayable() reports ready at once
+    audio: { addEventListener: vi.fn(), removeEventListener: vi.fn(), seeking: false, readyState: 4, paused: true },
   }
 }
 
@@ -79,6 +82,10 @@ function state({ participants, position = 0, playing = false }) {
 const UNAVAILABLE = { type: 'unavailable', message: 'Audiobookshelf could not be reached.' }
 const joe = (extra = {}) => ({ name: 'joe', is_host: true, away: false, ...extra })
 const rebecca = (extra = {}) => ({ name: 'rebecca', is_host: false, away: false, ...extra })
+
+// The page follows a room clock that runs on while the room plays, so a seek
+// lands a hair after the room's position.
+const lastSeek = () => h.player.seekTo.mock.calls.at(-1)?.[0]
 
 async function settle() {
   await flushPromises()
@@ -233,7 +240,7 @@ describe('Room page', () => {
     h.player.seekTo.mockClear()
     last().receive(state({ participants: [joe(), rebecca()], position: 300, playing: true }))
     await settle()
-    expect(h.player.seekTo).toHaveBeenCalledWith(300)
+    expect(lastSeek()).toBeCloseTo(300, 1)
     expect(h.player.play).toHaveBeenCalled()
     expect(wrapper.find('.notice.warn').exists()).toBe(false)
   })
@@ -261,7 +268,7 @@ describe('Room page', () => {
     expect(last().types()).toEqual(['create_room', 'create_room'])
     expect(last().sent.filter((m) => m.type === 'create_room')[1]).toEqual({
       type: 'create_room', room_id: 'abcd1234', abs_token: 'tok',
-      item_id: 'item1', item_title: 'Book', item_author: 'Author', library_id: 'lib1', episode_id: null,
+      item_id: 'item1', episode_id: null, settings: DEFAULT_ROOM_SETTINGS,
     })
   })
 
@@ -289,7 +296,7 @@ describe('Room page', () => {
     h.player.seekTo.mockClear()
     last().receive(state({ participants: [joe(), rebecca()], position: 300, playing: true }))
     await settle()
-    expect(h.player.seekTo).toHaveBeenCalledWith(300)
+    expect(lastSeek()).toBeCloseTo(300, 1)
     expect(h.player.play).toHaveBeenCalled()
   })
 
@@ -297,10 +304,12 @@ describe('Room page', () => {
     const query = { host: 'true', itemId: 'item1', title: 'Book', author: 'Author', libraryId: 'lib1' }
     await mountRoom({ username: 'joe', query })
     expect(last().types()).toEqual(['create_room'])
-    last().receive(state({ participants: [joe()] }))
+    // Opening the room: the server started it at Joe's own Audiobookshelf
+    // progress, and his page goes there without moving anyone.
+    last().receive(state({ participants: [joe()], position: 42 }))
     await settle()
-    // Opening the room: starts from the host's own Audiobookshelf progress.
-    expect(last().sent.find((m) => m.type === 'seek').position).toBe(42)
+    expect(lastSeek()).toBe(42)
+    expect(last().types()).toEqual(['create_room'])
 
     // Joe switches apps; his book keeps playing in the background.
     h.player.isPlaying.value = true
@@ -324,8 +333,32 @@ describe('Room page', () => {
     await settle()
 
     expect(last().types()).toEqual(['create_room'])
-    expect(h.player.seekTo).toHaveBeenCalledWith(500)
+    expect(lastSeek()).toBeCloseTo(500, 1)
     expect(h.player.play).toHaveBeenCalled()
+  })
+
+  // --- Drift ---
+
+  it("the server's sync brings back a page that fell behind", async () => {
+    await mountRoom()
+    last().receive(state({ participants: [joe(), rebecca()], position: 100, playing: true }))
+    await settle()
+    // Playing, but 10 s behind the room (a phone that stalled)
+    h.player.isPlaying.value = true
+    h.player.audio.paused = false
+    h.player.currentTime.value = 100
+    h.player.seekTo.mockClear()
+
+    last().receive({ type: 'sync', position: 110 })
+    await settle()
+    expect(lastSeek()).toBeCloseTo(110, 1)
+
+    // Close enough (within DRIFT_THRESHOLD): left alone
+    h.player.currentTime.value = 111
+    h.player.seekTo.mockClear()
+    last().receive({ type: 'sync', position: 112 })
+    await settle()
+    expect(h.player.seekTo).not.toHaveBeenCalled()
   })
 
   it('Leave gives the seat up and stops the connection', async () => {

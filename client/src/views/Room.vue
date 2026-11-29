@@ -53,7 +53,7 @@
             <div class="cover-wrap">
               <img
                 v-if="roomState.item?.id"
-                :src="`${absBase}/api/items/${roomState.item.id}/cover`"
+                :src="`/api/abs-proxy/api/items/${roomState.item.id}/cover`"
                 class="cover"
                 alt="cover"
               />
@@ -68,6 +68,7 @@
                 :value="player.currentTime.value"
                 :max="player.duration.value || 1"
                 step="1"
+                :disabled="!canControl"
                 @input="onSeek"
               />
               <span class="time">{{ fmt(player.duration.value) }}</span>
@@ -81,16 +82,21 @@
 
             <!-- Controls -->
             <div class="controls">
-              <button v-if="hasChapters" class="ctrl-btn" title="Previous chapter" aria-label="Previous chapter" @click="prevChapter">⏮</button>
-              <button class="ctrl-btn" @click="skip(-10)">-10s</button>
-              <button class="ctrl-btn play-btn" :class="{ buffering: buffering }" @click="togglePlay">
+              <button v-if="hasChapters" class="ctrl-btn" title="Previous chapter" aria-label="Previous chapter"
+                      :disabled="!canControl" @click="prevChapter">⏮</button>
+              <button class="ctrl-btn" :disabled="!canControl" @click="skip(-10)">-10s</button>
+              <button class="ctrl-btn play-btn" :class="{ buffering: buffering }" :disabled="!canControl" @click="togglePlay">
                 {{ buffering ? '⏳' : player.isPlaying.value ? '⏸' : '▶' }}
               </button>
-              <button class="ctrl-btn" @click="skip(10)">+10s</button>
+              <button class="ctrl-btn" :disabled="!canControl" @click="skip(10)">+10s</button>
               <button v-if="hasChapters" class="ctrl-btn" title="Next chapter" aria-label="Next chapter"
-                      :disabled="nextChapterAt === null" @click="nextChapter">⏭</button>
+                      :disabled="!canControl || nextChapterAt === null" @click="nextChapter">⏭</button>
             </div>
+            <div v-if="!canControl" class="locked-notice">🔒 Only the host can control playback</div>
             <div v-if="buffering" class="buffering-notice">Buffering…</div>
+            <button v-if="player.blocked.value" class="btn-unblock" @click="resumeBlockedAudio">
+              🔈 Your browser blocked audio. Tap to listen along
+            </button>
 
             <div class="volume-row">
               <label class="volume-label">Vol
@@ -134,6 +140,31 @@
 
           <div class="sidebar-divider"></div>
 
+          <h3>Room settings</h3>
+          <div class="room-settings">
+            <label class="setting" :class="{ readonly: !isHost }">
+              <input type="checkbox" :checked="roomSettings.host_only_controls" :disabled="!isHost"
+                     @change="e => updateSetting('host_only_controls', e.target.checked)" />
+              <span>Only host controls playback</span>
+            </label>
+            <label class="setting" :class="{ readonly: !isHost }">
+              <input type="checkbox" :checked="roomSettings.pause_on_join_leave" :disabled="!isHost"
+                     @change="e => updateSetting('pause_on_join_leave', e.target.checked)" />
+              <span>Pause on join / leave</span>
+            </label>
+          </div>
+
+          <div class="sidebar-divider"></div>
+
+          <h3>This device</h3>
+          <label class="setting" :class="{ readonly: !wakeLock.supported }">
+            <input type="checkbox" :checked="keepAwake" :disabled="!wakeLock.supported"
+                   @change="e => setKeepAwake(e.target.checked)" />
+            <span>Keep screen on<template v-if="!wakeLock.supported"> (not supported by this browser)</template></span>
+          </label>
+
+          <div class="sidebar-divider"></div>
+
           <h3>Bookmarks</h3>
           <div class="bookmark-add">
             <input
@@ -147,13 +178,33 @@
           <p v-if="bookmarkHint" class="bookmark-hint">{{ bookmarkHint }}</p>
           <ul class="bookmark-list">
             <li v-for="b in bookmarks" :key="b.time"
-                class="bookmark-item bookmark-seekable"
-                @click="seekToBookmark(b)">
+                class="bookmark-item"
+                :class="{ 'bookmark-seekable': canControl }"
+                @click="canControl && seekToBookmark(b)">
               <span class="bookmark-title">{{ b.title }}</span>
               <span class="bookmark-time">{{ fmt(b.time) }}</span>
             </li>
             <li v-if="bookmarks.length === 0" class="bookmark-empty">No bookmarks yet</li>
           </ul>
+        </div>
+      </div>
+
+      <!-- Phones suspend pages that aren't on screen -->
+      <div v-if="showMobileHint" class="hint-overlay">
+        <div class="hint-card">
+          <h3>Keep this page open</h3>
+          <p>
+            To save battery, your phone pauses pages that are in the background or behind a locked screen.
+            Keep ABS Party open and the screen on, or you'll drop out of the room and stop hearing what the others do.
+          </p>
+          <p v-if="wakeLock.supported && keepAwake">
+            "Keep screen on" is enabled while you're in a room. You can turn it off in the sidebar.
+          </p>
+          <label class="setting">
+            <input type="checkbox" v-model="hintDontShowAgain" />
+            <span>Don't show this again</span>
+          </label>
+          <button class="hint-ok" @click="closeMobileHint">Got it</button>
         </div>
       </div>
 
@@ -177,11 +228,17 @@ import { useSyncEngine } from '../composables/useSyncEngine.js'
 import { getBookmarks, createBookmark } from '../api/abs.js'
 import { useEventLog } from '../composables/useEventLog.js'
 import { useAudioCues } from '../composables/useAudioCues.js'
+import { useWakeLock } from '../composables/useWakeLock.js'
+import { useMediaSession } from '../composables/useMediaSession.js'
 import { shortenTitle } from '../utils/title.js'
 import { episodeLabel, episodeBookmarkTitle, bookmarksForRoom, canBookmarkAt } from '../utils/bookmarks.js'
 import { rememberRoom } from '../utils/session.js'
 import { chapterIndexAt, prevChapterStart, nextChapterStart } from '../utils/chapters.js'
 import { othersHere, shouldLead, applyParticipantEvent } from '../utils/roomSync.js'
+import { createRoomClock } from '../utils/roomClock.js'
+import { whenPlayable } from '../utils/playable.js'
+import { DEFAULT_ROOM_SETTINGS, loadRoomSettings, saveRoomSettings, normalizeRoomSettings } from '../utils/roomSettings.js'
+import { isMobileDevice, loadKeepAwake, saveKeepAwake, mobileHintDismissed, dismissMobileHint } from '../utils/device.js'
 
 const route = useRoute()
 const router = useRouter()
@@ -215,10 +272,19 @@ const bookmarks = ref([])
 const newBookmarkTitle = ref('')
 const bookmarkHint = ref('')
 let bookmarkHintTimer = null
-const roomState = reactive({ item: null, position: 0, playing: false, speed: 1 })
+const roomState = reactive({ item: null })
 const isHost = ref(isHostMode)
 // '' in a book room; in a podcast room, the episode name its bookmarks carry.
 const roomEpisodeLabel = computed(() => episodeLabel(roomState.item))
+const roomSettings = reactive({ ...DEFAULT_ROOM_SETTINGS })
+const canControl = computed(() => isHost.value || !roomSettings.host_only_controls)
+// Where the room should be right now, per the server's last word (see utils/roomClock.js)
+const clock = createRoomClock()
+// True once our ABS session is open and we've seeked to the room — before that, sync
+// messages only update `clock` and the open flow applies them afterwards
+let playerReady = false
+const DRIFT_CHECK_MS = 2000
+const READY_FALLBACK_MS = 20_000
 
 
 const previousTitle = document.title
@@ -239,11 +305,27 @@ onUnmounted(() => {
 })
 
 let bufferingTimeout = null
-let bufferingReadyCb = null
+let cancelPlayable = null
 
 let hasConnectedOnce = false
 
 const player = useAbsPlayer(absBase)
+
+const isMobile = isMobileDevice()
+const keepAwake = ref(loadKeepAwake(isMobile))
+const wakeLock = useWakeLock(keepAwake)
+const showMobileHint = ref(isMobile && !mobileHintDismissed())
+const hintDontShowAgain = ref(false)
+
+useMediaSession(() => roomState.item, player, {
+  play: () => {
+    if (player.blocked.value) resumeBlockedAudio()
+    else if (!player.isPlaying.value) togglePlay()
+  },
+  pause: () => { if (player.isPlaying.value) togglePlay() },
+  skip,
+  seekTo: seekRoom,
+})
 
 const { events: eventLog, addEvent } = useEventLog()
 const { playJoinLeave, playAlert } = useAudioCues(player.volume)
@@ -255,6 +337,17 @@ const { handleMessage: applySyncMsg } = useSyncEngine(player, rtt, () => {
 })
 
 let leaving = false
+
+// Drift correction: compare against the room clock and hard-seek when too far off.
+// The server's 'sync' messages keep that clock right (handleMessage).
+const driftTimer = setInterval(checkDrift, DRIFT_CHECK_MS)
+onUnmounted(() => clearInterval(driftTimer))
+
+function checkDrift() {
+  if (!playerReady || buffering.value || !clock.isPlaying()) return
+  if (!player.isPlaying.value || player.audio.seeking) return
+  applySyncMsg({ type: 'sync', position: clock.current() })
+}
 
 watch(connected, (val, old) => {
   // Disconnected on purpose (Leave, replaced, an error screen): nothing to report.
@@ -321,14 +414,15 @@ async function handleMessage(msg) {
     waitingForHost.value = false
     clearTimeout(joinRetryTimer)
     roomState.item = msg.item
-    roomState.position = msg.position
-    roomState.playing = msg.playing
-    roomState.speed = msg.speed
+    // Any ready-check we were part of is gone; an active one is re-sent right after room_state
+    cancelBuffering()
+    clock.set({ position: msg.position, playing: msg.playing, speed: msg.speed })
     // Play at the room's speed. This page only heard 'speed' messages sent
     // while it was connected, so one that joined or came back after the host
     // chose 1.5x played at 1x and fell further behind every second.
     if (Number.isFinite(msg.speed) && msg.speed > 0) player.setSpeed(msg.speed)
     participants.value = msg.participants
+    Object.assign(roomSettings, normalizeRoomSettings(msg.settings))
 
     const me = participants.value.find(p => p.name === displayName.value)
     isHost.value = me?.is_host ?? false
@@ -338,35 +432,29 @@ async function handleMessage(msg) {
     if (preparing.value && auth.token && roomState.item?.id) {
       preparing.value = false
       try {
-        const session = await player.open(auth.token, roomState.item.id, {
+        await player.open(auth.token, roomState.item.id, {
           episodeId: roomState.item.episode_id || null,
           episodeLabel: roomEpisodeLabel.value,
         })
         bookmarkSaved.value = player.preJoinBookmarkSaved.value
         setTimeout(() => { bookmarkSaved.value = false }, 5000)
         await loadBookmarks()
-        if (shouldLead({ firstOpen: true, isHostMode, others })) {
-          // Host opening the room: start from their own last ABS position and publish it so guests sync correctly
-          const startPos = Math.max(0, session.currentTime ?? 0)
-          player.seekTo(startPos)
-          send({ type: 'seek', position: startPos })
-        } else {
-          // Follow the room's canonical position (a guest, or the host reopening a room others are in)
-          player.seekTo(roomState.position)
-          if (roomState.playing) player.play()
-        }
+        playerReady = true
+        // A new room already starts at the host's ABS progress (the server looks
+        // it up), and a room that is still open is the truth: follow it.
+        followRoom()
       } catch (e) {
         fatalError.value = 'Failed to open playback session: ' + e.message
       }
+    } else if (!playerReady) {
+      // Still opening our session: the open flow follows the room when it's done
     } else if (shouldLead({ firstOpen: false, isHostMode, others })) {
       // Back after a drop with nobody else here: this page is the truth (it
       // may have kept playing in the background), so the room takes its state.
       leadRoom()
     } else {
       // Back after a drop: take the room's state from the people who stayed
-      player.seekTo(roomState.position)
-      if (roomState.playing) player.play()
-      else player.pause()
+      followRoom()
     }
     return
   }
@@ -424,6 +512,29 @@ async function handleMessage(msg) {
     scheduleUnavailableRetry()
     return
   }
+  if (msg.type === 'settings_changed') {
+    const before = { ...roomSettings }
+    Object.assign(roomSettings, normalizeRoomSettings(msg.settings))
+    if (before.host_only_controls !== roomSettings.host_only_controls) {
+      addEvent(roomSettings.host_only_controls
+        ? 'Host locked playback controls'
+        : 'Everyone can control playback again', 'normal')
+    }
+    if (before.pause_on_join_leave !== roomSettings.pause_on_join_leave) {
+      addEvent(roomSettings.pause_on_join_leave
+        ? 'Playback will pause when someone joins or leaves'
+        : 'Playback keeps going when someone joins or leaves', 'normal')
+    }
+    return
+  }
+  if (msg.type === 'control_denied') {
+    // Our local seek/pause was rejected — snap back to the room
+    addEvent('Only the host can control playback', 'alert')
+    cancelBuffering()
+    clock.set({ position: msg.position, playing: msg.playing })
+    if (playerReady) followRoom()
+    return
+  }
   if (msg.type === 'error') {
     fatalError.value = msg.message
     // No reconnecting behind the error screen: that used to rejoin quietly
@@ -433,14 +544,14 @@ async function handleMessage(msg) {
   }
 
   if (msg.type === 'play_intent') {
-    const initiator = msg.sender_name || 'Someone'
-    addEvent(`${initiator} starting playback — buffering…`, 'normal')
+    if (msg.joined) addEvent(`${msg.sender_name} joined — pausing until everyone has loaded…`, 'normal')
+    else addEvent(`${msg.sender_name || 'Someone'} starting playback — buffering…`, 'normal')
     cancelBuffering()
     buffering.value = true
-    player.seekTo(msg.position)
-    bufferingReadyCb = () => sendReady()
-    player.audio.addEventListener('canplaythrough', bufferingReadyCb, { once: true })
-    bufferingTimeout = setTimeout(sendReady, 20_000)
+    clock.set({ position: msg.position, playing: false })
+    // Still opening our session? The open flow calls startReadyWait() once it's done,
+    // so we don't claim ready before we've loaded anything.
+    if (playerReady) startReadyWait()
     return
   }
 
@@ -455,7 +566,47 @@ async function handleMessage(msg) {
   }
   if (msg.type === 'seek')  addEvent(`${msg.sender_name} seeked to ${fmt(msg.position)}`, 'normal')
 
-  applySyncMsg(msg)
+  if (msg.type === 'play') {
+    // The message took ~half an RTT to get here
+    clock.set({ position: msg.position + (rtt.value || 0) / 2000, playing: true })
+  } else if (msg.type === 'pause') {
+    clock.set({ position: msg.position, playing: false })
+  } else if (msg.type === 'seek') {
+    clock.set({ position: msg.position })
+  } else if (msg.type === 'speed') {
+    clock.set({ speed: msg.rate })
+  } else if (msg.type === 'sync') {
+    // The server's word on where the playing room is (hub.rs run_sync_ticker).
+    // It took about half a round trip to get here. Keeping the clock on it
+    // means a page that missed a message (or whose timers a phone slowed)
+    // still corrects against the room, not its own guess.
+    clock.set({ position: msg.position + (rtt.value || 0) / 2000 })
+    checkDrift()
+    return
+  }
+
+  if (playerReady) applySyncMsg(msg)
+}
+
+// Bring the local player in line with the room clock (after open, reconnect, denial)
+function followRoom() {
+  if (buffering.value) {
+    startReadyWait()
+    return
+  }
+  player.seekTo(clock.current())
+  if (clock.isPlaying()) player.play()
+  else player.pause()
+}
+
+// Part of a ready-check: pause, seek to the agreed spot, report ready once buffered
+function startReadyWait() {
+  cancelPlayable?.()
+  clearTimeout(bufferingTimeout)
+  player.pause()
+  player.seekTo(clock.current())
+  cancelPlayable = whenPlayable(player.audio, sendReady)
+  bufferingTimeout = setTimeout(sendReady, READY_FALLBACK_MS)
 }
 
 function sendReady() {
@@ -467,10 +618,14 @@ function cancelBuffering() {
   buffering.value = false
   clearTimeout(bufferingTimeout)
   bufferingTimeout = null
-  if (bufferingReadyCb) {
-    player.audio.removeEventListener('canplaythrough', bufferingReadyCb)
-    bufferingReadyCb = null
-  }
+  cancelPlayable?.()
+  cancelPlayable = null
+}
+
+// Autoplay was refused: this click is the user gesture the browser wants
+function resumeBlockedAudio() {
+  player.seekTo(clock.current())
+  player.play()
 }
 
 // Ask for the room again every few seconds, but only while this page is on
@@ -512,11 +667,22 @@ function clearUnavailable() {
 }
 
 // Alone in the room after a reconnect: make the room match this page.
+// (Only someone who may steer it: in a host-only room a guest follows.)
 function leadRoom() {
+  if (!canControl.value) {
+    followRoom()
+    return
+  }
   const pos = player.currentTime.value
-  if (player.isPlaying.value && !roomState.playing) send({ type: 'play_intent', position: pos })
-  else if (!player.isPlaying.value && roomState.playing) send({ type: 'pause', position: pos })
-  else send({ type: 'seek', position: pos })
+  if (player.isPlaying.value && !clock.isPlaying()) {
+    send({ type: 'play_intent', position: pos })
+  } else if (!player.isPlaying.value && clock.isPlaying()) {
+    clock.set({ position: pos, playing: false })
+    send({ type: 'pause', position: pos })
+  } else {
+    clock.set({ position: pos })
+    send({ type: 'seek', position: pos })
+  }
 }
 
 // "Use this page" after another page took the seat: connect again; the
@@ -535,9 +701,11 @@ function rejoinRoom() {
 }
 
 // The message that puts this page in the room: the host's page (re)opens it,
-// a guest's joins. Until the room's state has arrived, the host's details come
-// from the link that opened this page. (Before, a host page asking again at
-// that point sent a plain join, and then waited for a host: itself.)
+// a guest's joins. Until the room's state has arrived, the host's choice comes
+// from the link that opened this page and the settings it picked (BookPicker).
+// (Before, a host page asking again at that point sent a plain join, and then
+// waited for a host: itself.) The server looks up the title, author and start
+// position in ABS; the settings only count if the room has to be made anew.
 function joinMessage() {
   if (!isHostMode) return { type: 'join', room_id: roomId.value, abs_token: auth.token }
   const it = roomState.item
@@ -546,17 +714,43 @@ function joinMessage() {
     room_id: roomId.value,
     abs_token: auth.token,
     item_id: it ? it.id : route.query.itemId,
-    item_title: it ? it.title : route.query.title,
-    item_author: it ? it.author : route.query.author,
-    library_id: it ? it.library_id : route.query.libraryId,
     episode_id: (it ? it.episode_id : route.query.episodeId) || null,
+    settings: it ? { ...roomSettings } : loadRoomSettings(),
   }
 }
 
+function setKeepAwake(on) {
+  keepAwake.value = on
+  saveKeepAwake(on)
+}
+
+function closeMobileHint() {
+  showMobileHint.value = false
+  if (hintDontShowAgain.value) dismissMobileHint()
+  // This click is a user gesture: a good moment for what browsers refuse without one
+  wakeLock.acquire()
+  if (player.blocked.value) resumeBlockedAudio()
+}
+
+function updateSetting(key, value) {
+  if (!isHost.value) return
+  const settings = { ...roomSettings, [key]: value }
+  // Remember for the next room this user creates
+  saveRoomSettings(settings)
+  send({ type: 'update_settings', settings })
+}
+
 function togglePlay() {
+  if (player.blocked.value) {
+    // Room is playing, only our browser refused: just join in locally
+    resumeBlockedAudio()
+    return
+  }
+  if (!canControl.value) return
   const pos = player.currentTime.value
   if (player.isPlaying.value) {
     player.pause()
+    clock.set({ position: pos, playing: false })
     send({ type: 'pause', position: pos })
     addEvent('You paused playback', 'normal')
   } else {
@@ -566,17 +760,11 @@ function togglePlay() {
 }
 
 function onSeek(evt) {
-  const pos = Number(evt.target.value)
-  player.seekTo(pos)
-  send({ type: 'seek', position: pos })
-  addEvent(`You seeked to ${fmt(pos)}`, 'normal')
+  seekRoom(Number(evt.target.value))
 }
 
 function skip(seconds) {
-  const pos = Math.max(0, player.currentTime.value + seconds)
-  player.seekTo(pos)
-  send({ type: 'seek', position: pos })
-  addEvent(`You seeked to ${fmt(pos)}`, 'normal')
+  seekRoom(Math.max(0, player.currentTime.value + seconds))
 }
 
 // --- Chapters ---
@@ -587,13 +775,6 @@ const currentChapterIndex = computed(() => chapterIndexAt(chapters.value, player
 const currentChapter = computed(() => chapters.value[currentChapterIndex.value] ?? null)
 const nextChapterAt = computed(() => nextChapterStart(chapters.value, player.currentTime.value))
 const chapterListEl = ref(null)
-
-// Seek here and take the room along (the same message as dragging the bar).
-function seekRoom(pos) {
-  player.seekTo(pos)
-  send({ type: 'seek', position: pos })
-  addEvent(`You seeked to ${fmt(pos)}`, 'normal')
-}
 
 function seekToChapter(c) {
   seekRoom(c.start)
@@ -621,9 +802,16 @@ watch(currentChapterIndex, async () => {
 })
 
 function seekToBookmark(b) {
-  player.seekTo(b.time)
-  send({ type: 'seek', position: b.time })
-  addEvent(`You seeked to ${fmt(b.time)}`, 'normal')
+  seekRoom(b.time)
+}
+
+// Seek here and take the room along (the bar, the skip buttons, chapters, bookmarks).
+function seekRoom(pos) {
+  if (!canControl.value) return
+  player.seekTo(pos)
+  clock.set({ position: pos })
+  send({ type: 'seek', position: pos })
+  addEvent(`You seeked to ${fmt(pos)}`, 'normal')
 }
 
 function showBookmarkHint(text) {
@@ -741,6 +929,8 @@ function fmt(s) {
 .ctrl-btn:disabled { opacity: 0.4; cursor: default; }
 .play-btn { font-size: 1.5rem; padding: 0.75rem 1.5rem; background: #6c5ce7; border-color: #6c5ce7; color: #fff; border-radius: 50%; width: 64px; height: 64px; display: flex; align-items: center; justify-content: center; }
 .play-btn.buffering { background: #fdcb6e; border-color: #fdcb6e; color: #2d3436; }
+.locked-notice { font-size: 0.8rem; color: #888; }
+.btn-unblock { background: #fdcb6e; color: #2d3436; border: none; border-radius: 8px; padding: 0.6rem 1rem; cursor: pointer; font-weight: 600; }
 .buffering-notice { font-size: 0.8rem; color: #fdcb6e; }
 
 .volume-row { display: flex; align-items: center; justify-content: center; }
@@ -748,6 +938,10 @@ function fmt(s) {
 .volume-slider { width: 90px; accent-color: #6c5ce7; cursor: pointer; }
 
 .sidebar h3 { margin: 0 0 0.75rem; font-size: 0.9rem; color: #aaa; }
+.room-settings { display: flex; flex-direction: column; gap: 0.45rem; }
+.setting { display: flex; align-items: center; gap: 0.45rem; font-size: 0.8rem; color: #ccc; cursor: pointer; }
+.setting input { accent-color: #6c5ce7; margin: 0; }
+.setting.readonly { color: #777; cursor: default; }
 .sidebar-divider { border: none; border-top: 1px solid #0f3460; margin: 1rem 0; }
 .bookmark-add { display: flex; gap: 0.4rem; margin-bottom: 0.6rem; }
 .bookmark-input { flex: 1; min-width: 0; padding: 0.3rem 0.5rem; background: #0f3460; border: 1px solid #1a4a80; border-radius: 4px; color: #fff; font-size: 0.8rem; }
@@ -777,4 +971,27 @@ function fmt(s) {
 .event-time { color: #444; flex-shrink: 0; }
 .event-normal .event-msg { color: #778; }
 .event-alert .event-msg { color: #e17055; }
+
+.hint-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.7); display: flex; align-items: center; justify-content: center; padding: 1rem; z-index: 100; }
+.hint-card { background: #16213e; border-radius: 12px; padding: 1.5rem; width: 100%; max-width: 380px; display: flex; flex-direction: column; gap: 0.75rem; }
+.hint-card h3 { margin: 0; color: #e0e0e0; }
+.hint-card p { margin: 0; font-size: 0.9rem; color: #ccc; line-height: 1.4; }
+.hint-card .setting { font-size: 0.9rem; }
+.hint-ok { padding: 0.65rem; background: #6c5ce7; border: none; border-radius: 6px; color: #fff; font-size: 1rem; cursor: pointer; }
+
+/* Phones: player and sidebar stack in one scrolling column; header and event log stay put */
+@media (max-width: 700px) {
+  .room-header { gap: 0.5rem 1rem; padding: 0.6rem 1rem; }
+  .room-meta { flex-basis: 100%; min-width: 0; }
+  .room-title { font-size: 0.95rem; }
+  .room-code { margin-right: auto; }
+  .room-body { flex-direction: column; overflow-y: auto; }
+  .player-area { flex: none; padding: 1rem; overflow: visible; }
+  .player { gap: 1.1rem; }
+  .cover-wrap { width: min(220px, 55vw); height: min(220px, 55vw); }
+  .sidebar { width: auto; flex: none; overflow: visible; border-left: none; border-top: 1px solid #0f3460; }
+  .setting, .bookmark-item, .bookmark-input, .btn-bookmark-add { font-size: 0.9rem; }
+  .bookmark-item { padding: 0.25rem 0; }
+  .event-log { padding: 0.35rem 1rem calc(0.35rem + env(safe-area-inset-bottom)); }
+}
 </style>

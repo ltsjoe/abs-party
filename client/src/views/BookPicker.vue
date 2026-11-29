@@ -76,7 +76,7 @@
             >
               <img
                 v-if="ep.podcast?.coverPath"
-                :src="`${absBase}/api/items/${ep.libraryItemId}/cover`"
+                :src="`/api/abs-proxy/api/items/${ep.libraryItemId}/cover`"
                 alt=""
                 class="episode-cover"
               />
@@ -123,7 +123,7 @@
             >
               <img
                 v-if="item.media?.coverPath"
-                :src="`${absBase}/api/items/${item.id}/cover`"
+                :src="`/api/abs-proxy/api/items/${item.id}/cover`"
                 :alt="item.media.metadata.title"
                 class="cover"
                 @load="e => e.target.classList.add('loaded')"
@@ -149,6 +149,16 @@
         <div class="overlay-card">
           <h3>Create room for "{{ pickedItem.title }}"?</h3>
           <p v-if="pickedItem.episodeId && pickedItem.author" class="overlay-sub">{{ pickedItem.author }}</p>
+          <div class="room-options">
+            <label class="option">
+              <input type="checkbox" v-model="roomSettings.host_only_controls" />
+              <span>Only I can play, pause &amp; seek</span>
+            </label>
+            <label class="option">
+              <input type="checkbox" v-model="roomSettings.pause_on_join_leave" />
+              <span>Pause when someone joins or leaves</span>
+            </label>
+          </div>
           <p v-if="createError" class="error">{{ createError }}</p>
           <div class="overlay-actions">
             <button @click="pickedItem = null">Cancel</button>
@@ -161,12 +171,13 @@
 </template>
 
 <script setup>
-import { ref, computed, inject, onMounted, watch } from 'vue'
+import { ref, reactive, computed, inject, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { getLibraries, getLibraryItems, searchLibraryItems, getRecentEpisodes, getItem, getMe } from '../api/abs.js'
 import {
   sortNewestFirst, formatDuration, formatDate, progressByEpisode, progressLabel, bookChoice, episodeChoice,
 } from '../utils/episodes.js'
+import { loadRoomSettings, saveRoomSettings } from '../utils/roomSettings.js'
 
 const router = useRouter()
 const auth = inject('auth')
@@ -228,6 +239,7 @@ watch(search, () => {
 // What the "Create room" box is about: see bookChoice/episodeChoice.
 const pickedItem = ref(null)
 const createError = ref('')
+const roomSettings = reactive(loadRoomSettings())
 
 onMounted(async () => {
   try {
@@ -354,13 +366,10 @@ function pick(choice) {
 function createRoom() {
   const choice = pickedItem.value
   const roomId = crypto.randomUUID().replace(/-/g, '').slice(0, 8)
-  const query = {
-    host: 'true',
-    itemId: choice.itemId,
-    libraryId: choice.libraryId,
-    title: choice.title,
-    author: choice.author,
-  }
+  // Room.vue reads these back when sending create_room; the server looks up
+  // the title, author and start position in ABS itself.
+  saveRoomSettings(roomSettings)
+  const query = { host: 'true', itemId: choice.itemId }
   // A podcast room plays one episode; Room.vue sends it as episode_id.
   if (choice.episodeId) query.episodeId = choice.episodeId
   router.push({ path: `/room/${roomId}`, query })
@@ -412,7 +421,17 @@ h2 { margin: 0; }
 .overlay-sub { margin: -0.5rem 0 1rem; color: #888; font-size: 0.85rem; }
 .overlay-card label { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.85rem; color: #aaa; margin-bottom: 1rem; }
 .overlay-card input { padding: 0.6rem 0.75rem; border: 1px solid #0f3460; border-radius: 6px; background: #0f3460; color: #fff; font-size: 1rem; }
+.room-options { display: flex; flex-direction: column; gap: 0.5rem; margin-bottom: 1.25rem; }
+.overlay-card .option { flex-direction: row; align-items: center; gap: 0.5rem; margin: 0; font-size: 0.85rem; color: #ccc; cursor: pointer; }
+.overlay-card .option input { padding: 0; accent-color: #6c5ce7; }
 .overlay-actions { display: flex; gap: 0.75rem; }
 .overlay-actions button { flex: 1; padding: 0.65rem; border: none; border-radius: 6px; cursor: pointer; background: #2d3436; color: #ccc; }
 .overlay-actions .primary { background: #6c5ce7; color: #fff; }
+@media (max-width: 700px) {
+  .page { padding: 1rem; }
+  .grid { grid-template-columns: repeat(auto-fill, minmax(105px, 1fr)); gap: 0.75rem; }
+  .toolbar { flex-wrap: wrap; }
+  .search { flex-basis: 100%; }
+  .overlay-card { margin: 1rem; padding: 1.5rem; }
+}
 </style>
