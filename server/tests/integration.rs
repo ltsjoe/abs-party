@@ -364,10 +364,33 @@ async fn websocket_tells_a_refused_token_apart_from_abs_being_down() {
     let refused = join_reply(spawn_checking_server(format!("http://{abs_addr}")).await, "old-key").await;
     assert_eq!(refused["type"], "auth_failed", "{refused}");
 
-    // Nothing listens on port 9 here: ABS can't be reached, so the token may be fine.
+    // Nothing listens on port 9 here: ABS can't be reached, so the token may be
+    // fine. Not an `error` (the page gives up on those): `unavailable`, which
+    // the page answers by asking again.
     let down = join_reply(spawn_checking_server("http://127.0.0.1:9".into()).await, "old-key").await;
-    assert_eq!(down["type"], "error", "{down}");
+    assert_eq!(down["type"], "unavailable", "{down}");
     assert!(down["message"].as_str().unwrap().contains("could not be reached"), "{down}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hung_abs_check_gives_up_instead_of_holding_the_join() {
+    // A stand-in ABS that takes a minute to answer. Without a time limit the
+    // join would wait that minute and then succeed (room_not_found here); with
+    // it, the check gives up after ME_TIMEOUT. The paused clock jumps ahead
+    // while nothing else is running, so this takes no real time.
+    let abs = axum::Router::new().route(
+        "/api/me",
+        axum::routing::get(|| async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            axum::Json(serde_json::json!({ "id": "u1", "username": "alice" }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let abs_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, abs).await.unwrap() });
+
+    let reply = join_reply(spawn_checking_server(format!("http://{abs_addr}")).await, "tok").await;
+    assert_eq!(reply["type"], "unavailable", "{reply}");
 }
 
 // --- Phones that drop their connection (switching apps to text someone) ---

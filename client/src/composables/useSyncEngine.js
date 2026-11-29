@@ -1,8 +1,10 @@
 // Receives sync commands from the server and applies them to the player.
 // Handles latency compensation on play commands using RTT.
-// Drift correction: if we're more than DRIFT_THRESHOLD seconds off, hard-seek.
+// Drift correction: while the room plays, the server sends its position every
+// few seconds ('sync', server/src/hub.rs run_sync_ticker). If we're more than
+// DRIFT_THRESHOLD seconds off, hard-seek.
 
-const DRIFT_THRESHOLD = 2.5
+export const DRIFT_THRESHOLD = 2.5
 
 export function useSyncEngine(player, rtt, onDesync) {
   function handleMessage(msg) {
@@ -26,9 +28,18 @@ export function useSyncEngine(player, rtt, onDesync) {
         player.setSpeed(msg.rate)
         break
       case 'sync': {
-        const drift = Math.abs(player.currentTime.value - msg.position)
+        // Only a player that is actually playing gets corrected. A paused
+        // audio element is between two files of the book, past its end, or
+        // was paused from the phone's lock screen; seeking it would fight that.
+        if (!player.isPlaying.value || player.audio?.paused) break
+        // The message took about half a round trip to get here.
+        const target = msg.position + (rtt.value || 0) / 2000
+        // The server's clock runs on past the end of the book; don't follow it there.
+        const end = player.duration?.value
+        if (end && target >= end) break
+        const drift = Math.abs(player.currentTime.value - target)
         if (drift > DRIFT_THRESHOLD) {
-          player.seekTo(msg.position)
+          player.seekTo(target)
           onDesync?.()
         }
         break
