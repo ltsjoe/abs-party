@@ -3,7 +3,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::models::{ItemInfo, ParticipantInfo, ServerMessage};
+use crate::models::{ItemInfo, ParticipantInfo, RoomSettings, ServerMessage};
 
 /// One person's seat in a room. `id` is the WebSocket connection that holds the
 /// seat right now: when the same person reconnects, the seat keeps its place
@@ -45,10 +45,11 @@ pub struct Room {
     /// Set once the room is taken out of the room map. A join that found the
     /// room just before that sees this and treats the room as gone.
     pub closed: bool,
+    pub settings: RoomSettings,
 }
 
 impl Room {
-    pub fn new(id: String, item: ItemInfo, host: Participant) -> Self {
+    pub fn new(id: String, item: ItemInfo, host: Participant, settings: RoomSettings) -> Self {
         Self {
             id,
             item,
@@ -62,6 +63,7 @@ impl Room {
             ready_check: None,
             empty_epoch: 0,
             closed: false,
+            settings,
         }
     }
 
@@ -150,6 +152,19 @@ impl Room {
         self.host_id == id
     }
 
+    /// Whether this participant may play, pause or seek.
+    pub fn may_control(&self, id: Uuid) -> bool {
+        !self.settings.host_only_controls || self.is_host(id)
+    }
+
+    /// Tell a participant whose control was rejected where the room actually is.
+    pub fn deny_control(&self, id: Uuid) {
+        self.send_to(id, ServerMessage::ControlDenied {
+            position: self.estimated_position(),
+            playing: self.playing,
+        });
+    }
+
     pub fn state_message(&self) -> ServerMessage {
         ServerMessage::RoomState {
             room_id: self.id.clone(),
@@ -158,6 +173,7 @@ impl Room {
             playing: self.playing,
             speed: self.speed,
             participants: self.participant_infos(),
+            settings: self.settings,
         }
     }
 }
@@ -176,7 +192,7 @@ pub(crate) mod test_helpers {
     use tokio::sync::mpsc;
 
     pub fn make_item() -> ItemInfo {
-        ItemInfo { id: "item1".into(), library_id: "lib1".into(), episode_id: None, title: "Book".into(), author: "Author".into() }
+        ItemInfo { id: Uuid::new_v4(), library_id: Uuid::new_v4(), episode_id: None, title: "Book".into(), author: "Author".into() }
     }
 
     pub fn make_participant(name: &str) -> (Participant, mpsc::UnboundedReceiver<ServerMessage>) {
@@ -192,13 +208,13 @@ pub(crate) mod test_helpers {
 mod tests {
     use super::*;
     use super::test_helpers::*;
-    use crate::models::ServerMessage;
+    use crate::models::{RoomSettings, ServerMessage};
 
     #[test]
     fn new_room_sets_host() {
         let (host, _rx) = make_participant("Alice");
         let host_id = host.id;
-        let room = Room::new("r1".into(), make_item(), host);
+        let room = Room::new("r1".into(), make_item(), host, RoomSettings::default());
         assert!(room.is_host(host_id));
         assert_eq!(room.participants.len(), 1);
     }
@@ -206,7 +222,7 @@ mod tests {
     #[test]
     fn participant_infos_marks_host() {
         let (host, _rx) = make_participant("Alice");
-        let room = Room::new("r1".into(), make_item(), host);
+        let room = Room::new("r1".into(), make_item(), host, RoomSettings::default());
         let infos = room.participant_infos();
         assert_eq!(infos.len(), 1);
         assert!(infos[0].is_host);
@@ -219,7 +235,7 @@ mod tests {
         let (guest, _guest_rx) = make_participant("Bob");
         let guest_id = guest.id;
         let host_id = host.id;
-        let mut room = Room::new("r1".into(), make_item(), host);
+        let mut room = Room::new("r1".into(), make_item(), host, RoomSettings::default());
         room.participants.push(guest);
 
         let name = room.remove_participant(guest_id);
@@ -234,7 +250,7 @@ mod tests {
         let (guest, mut guest_rx) = make_participant("Bob");
         let host_id = host.id;
         let guest_id = guest.id;
-        let mut room = Room::new("r1".into(), make_item(), host);
+        let mut room = Room::new("r1".into(), make_item(), host, RoomSettings::default());
         room.participants.push(guest);
 
         room.remove_participant(host_id);
@@ -253,7 +269,7 @@ mod tests {
         let (here, _here_rx) = make_participant("Carol");
         let host_id = host.id;
         let here_id = here.id;
-        let mut room = Room::new("r1".into(), make_item(), host);
+        let mut room = Room::new("r1".into(), make_item(), host, RoomSettings::default());
         room.participants.push(Participant { away: true, ..away });
         room.participants.push(here);
 
@@ -266,7 +282,7 @@ mod tests {
     fn broadcast_skips_away_seats() {
         let (host, mut host_rx) = make_participant("Alice");
         let (away, mut away_rx) = make_participant("Bob");
-        let mut room = Room::new("r1".into(), make_item(), host);
+        let mut room = Room::new("r1".into(), make_item(), host, RoomSettings::default());
         room.participants.push(Participant { away: true, ..away });
 
         room.broadcast(&ServerMessage::Pong { sent_at: 1 });
@@ -279,7 +295,7 @@ mod tests {
     fn is_empty_after_all_leave() {
         let (host, _rx) = make_participant("Alice");
         let host_id = host.id;
-        let mut room = Room::new("r1".into(), make_item(), host);
+        let mut room = Room::new("r1".into(), make_item(), host, RoomSettings::default());
         assert!(!room.is_empty());
         room.remove_participant(host_id);
         assert!(room.is_empty());
@@ -288,7 +304,7 @@ mod tests {
     #[test]
     fn state_message_reflects_room_state() {
         let (host, _rx) = make_participant("Alice");
-        let mut room = Room::new("r1".into(), make_item(), host);
+        let mut room = Room::new("r1".into(), make_item(), host, RoomSettings::default());
         room.position = 42.0;
         room.playing = true;
         room.speed = 1.5;

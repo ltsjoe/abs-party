@@ -1,7 +1,10 @@
 use anyhow::Result;
 use reqwest::{Client, header};
 
-use crate::models::{AbsApiKey, AbsApiKeyCreated, AbsLoginResponse, AbsMeResponse, AbsUserSummary};
+use crate::models::{
+    AbsApiKey, AbsApiKeyCreated, AbsItemResponse, AbsLoginResponse, AbsMeResponse, AbsUserSummary, ItemInfo,
+};
+use uuid::Uuid;
 
 /// True when ABS answered 401 or 403, i.e. it refused the token itself (expired,
 /// deleted or never valid), as opposed to ABS being unreachable or erroring.
@@ -11,7 +14,15 @@ pub fn is_auth_refusal(err: &anyhow::Error) -> bool {
         .is_some_and(|s| s == reqwest::StatusCode::UNAUTHORIZED || s == reqwest::StatusCode::FORBIDDEN)
 }
 
-/// How long a token check may take (see `AbsClient::me`).
+/// True when ABS answered with a 4xx: the request itself is wrong (no such
+/// item, no access to its library), so asking again won't help.
+pub fn is_client_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<reqwest::Error>()
+        .and_then(|e| e.status())
+        .is_some_and(|s| s.is_client_error())
+}
+
+/// How long a token check, or an item lookup, may take (see `AbsClient::me`).
 pub const ME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub struct AbsClient {
@@ -64,14 +75,47 @@ impl AbsClient {
         Ok(resp)
     }
 
+    /// The item (or one episode of a podcast) plus where `token`'s user would
+    /// start playing it. Fails if the item doesn't exist or the user can't
+    /// access its library; `Ok(None)` when `episode_id` isn't one of its
+    /// episodes. Gives up after `ME_TIMEOUT` like `me`, so a hung ABS answers
+    /// `unavailable` instead of holding the room's creation.
+    pub async fn item(&self, token: &str, item_id: Uuid, episode_id: Option<&str>) -> Result<Option<(ItemInfo, f64)>> {
+        let mut query = vec![("expanded", "1"), ("include", "progress")];
+        // ABS gives the episode's own progress when asked for it by id
+        // (LibraryItemController.findOne reads `episode` with include=progress).
+        if let Some(ep) = episode_id {
+            query.push(("episode", ep));
+        }
+        let resp = self
+            .client
+            .get(format!("{}/api/items/{item_id}", self.base_url))
+            .query(&query)
+            .bearer_auth(token)
+            .timeout(ME_TIMEOUT)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<AbsItemResponse>()
+            .await?;
+        let start = resp.start_position();
+        Ok(resp.into_item(episode_id).map(|item| (item, start)))
+    }
+
+    /// `token: None` sends no Authorization header (for endpoints ABS serves without auth).
     pub async fn proxy_raw(
         &self,
-        token: &str,
+        token: Option<&str>,
         method: reqwest::Method,
         url: &str,
         body: bytes::Bytes,
     ) -> Result<(u16, bytes::Bytes, Option<String>)> {
-        let mut builder = self.client.request(method, url).bearer_auth(token);
+        let mut builder = self.client.request(method, url);
+        match token {
+            Some(t) => builder = builder.bearer_auth(t),
+            // Unauthenticated requests are image fetches; the default Accept is JSON
+            None => builder = builder.header(reqwest::header::ACCEPT, "image/*,*/*;q=0.8"),
+        }
         if !body.is_empty() {
             builder = builder
                 .header(reqwest::header::CONTENT_TYPE, "application/json")

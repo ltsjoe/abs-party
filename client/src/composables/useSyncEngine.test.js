@@ -18,25 +18,12 @@ function makePlayer(initialTime = 0, { playing = false, paused = !playing, durat
 }
 
 describe('useSyncEngine', () => {
-  it('ignores all commands when caller is host', () => {
-    const player = makePlayer()
-    const { handleMessage } = useSyncEngine(player, ref(0))
-
-    handleMessage({ type: 'play', position: 100 }, true)
-    handleMessage({ type: 'pause', position: 100 }, true)
-    handleMessage({ type: 'seek', position: 100 }, true)
-
-    expect(player.play).not.toHaveBeenCalled()
-    expect(player.pause).not.toHaveBeenCalled()
-    expect(player.seekTo).not.toHaveBeenCalled()
-  })
-
   it('applies play with latency compensation', () => {
     const player = makePlayer()
     const rtt = ref(400) // 400ms → 0.2s offset
     const { handleMessage } = useSyncEngine(player, rtt)
 
-    handleMessage({ type: 'play', position: 100 }, false)
+    handleMessage({ type: 'play', position: 100 })
 
     expect(player.seekTo).toHaveBeenCalledWith(100.2)
     expect(player.play).toHaveBeenCalled()
@@ -46,7 +33,7 @@ describe('useSyncEngine', () => {
     const player = makePlayer()
     const { handleMessage } = useSyncEngine(player, ref(0))
 
-    handleMessage({ type: 'play', position: 50 }, false)
+    handleMessage({ type: 'play', position: 50 })
 
     expect(player.seekTo).toHaveBeenCalledWith(50)
     expect(player.play).toHaveBeenCalled()
@@ -56,7 +43,7 @@ describe('useSyncEngine', () => {
     const player = makePlayer()
     const { handleMessage } = useSyncEngine(player, ref(0))
 
-    handleMessage({ type: 'pause', position: 77.5 }, false)
+    handleMessage({ type: 'pause', position: 77.5 })
 
     expect(player.seekTo).toHaveBeenCalledWith(77.5)
     expect(player.pause).toHaveBeenCalled()
@@ -66,7 +53,7 @@ describe('useSyncEngine', () => {
     const player = makePlayer()
     const { handleMessage } = useSyncEngine(player, ref(0))
 
-    handleMessage({ type: 'seek', position: 200 }, false)
+    handleMessage({ type: 'seek', position: 200 })
 
     expect(player.seekTo).toHaveBeenCalledWith(200)
     expect(player.play).not.toHaveBeenCalled()
@@ -76,7 +63,7 @@ describe('useSyncEngine', () => {
     const player = makePlayer()
     const { handleMessage } = useSyncEngine(player, ref(0))
 
-    handleMessage({ type: 'speed', rate: 1.5 }, false)
+    handleMessage({ type: 'speed', rate: 1.5 })
 
     expect(player.setSpeed).toHaveBeenCalledWith(1.5)
   })
@@ -86,7 +73,7 @@ describe('useSyncEngine', () => {
     const { handleMessage } = useSyncEngine(player, ref(0))
 
     // 101 vs 100 = 1s drift, below 2.5s threshold
-    handleMessage({ type: 'sync', position: 101 }, false)
+    handleMessage({ type: 'sync', position: 101 })
 
     expect(player.seekTo).not.toHaveBeenCalled()
   })
@@ -96,7 +83,7 @@ describe('useSyncEngine', () => {
     const { handleMessage } = useSyncEngine(player, ref(0))
 
     // 107 vs 100 = 7s drift, above 2.5s threshold
-    handleMessage({ type: 'sync', position: 107 }, false)
+    handleMessage({ type: 'sync', position: 107 })
 
     expect(player.seekTo).toHaveBeenCalledWith(107)
   })
@@ -106,7 +93,7 @@ describe('useSyncEngine', () => {
     const { handleMessage } = useSyncEngine(player, ref(0))
 
     // guest is 10s ahead — should seek back
-    handleMessage({ type: 'sync', position: 100 }, false)
+    handleMessage({ type: 'sync', position: 100 })
 
     expect(player.seekTo).toHaveBeenCalledWith(100)
   })
@@ -122,13 +109,13 @@ describe('useSyncEngine', () => {
     expect(onDesync).toHaveBeenCalledTimes(1)
   })
 
-  it('sync allows for the time the message took to arrive', () => {
+  it('sync seeks to the position as given (Room.vue allows for the trip in its clock)', () => {
     const player = makePlayer(100, { playing: true })
-    const { handleMessage } = useSyncEngine(player, ref(400)) // 0.2 s each way
+    const { handleMessage } = useSyncEngine(player, ref(400))
 
     handleMessage({ type: 'sync', position: 107 })
 
-    expect(player.seekTo).toHaveBeenCalledWith(107.2)
+    expect(player.seekTo).toHaveBeenCalledWith(107)
   })
 
   it('sync leaves a page alone that is not playing', () => {
@@ -164,7 +151,7 @@ describe('useSyncEngine', () => {
     const { handleMessage } = useSyncEngine(player, ref(0))
 
     // Should not throw
-    handleMessage({ type: 'room_state', position: 0 }, false)
+    handleMessage({ type: 'room_state', position: 0 })
 
     expect(player.play).not.toHaveBeenCalled()
     expect(player.seekTo).not.toHaveBeenCalled()

@@ -1,8 +1,10 @@
 // Receives sync commands from the server and applies them to the player.
 // Handles latency compensation on play commands using RTT.
-// Drift correction: while the room plays, the server sends its position every
-// few seconds ('sync', server/src/hub.rs run_sync_ticker). If we're more than
-// DRIFT_THRESHOLD seconds off, hard-seek.
+// Drift correction: 'sync' carries where the room is right now, from Room.vue's
+// room clock (utils/roomClock.js), which it checks every couple of seconds and
+// sets from the server's own 'sync' (server/src/hub.rs run_sync_ticker, latency
+// already allowed for there). If we're more than DRIFT_THRESHOLD seconds off,
+// hard-seek.
 
 export const DRIFT_THRESHOLD = 2.5
 
@@ -32,8 +34,7 @@ export function useSyncEngine(player, rtt, onDesync) {
         // audio element is between two files of the book, past its end, or
         // was paused from the phone's lock screen; seeking it would fight that.
         if (!player.isPlaying.value || player.audio?.paused) break
-        // The message took about half a round trip to get here.
-        const target = msg.position + (rtt.value || 0) / 2000
+        const target = msg.position
         // The server's clock runs on past the end of the book; don't follow it there.
         const end = player.duration?.value
         if (end && target >= end) break
