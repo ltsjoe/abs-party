@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use tokio::sync::Mutex;
@@ -395,6 +395,46 @@ fn room_emptied(rooms: &RoomMap, arc: &Arc<Mutex<Room>>, room: &mut Room, holds:
 fn close_room(rooms: &RoomMap, arc: &Arc<Mutex<Room>>, room: &mut Room) {
     room.closed = true;
     rooms.remove_if(&room.id, |_, v| Arc::ptr_eq(v, arc));
+}
+
+// --- Drift correction ---
+//
+// Play, pause and seek line everyone up, but nothing kept them lined up
+// afterwards: a phone that stalled on a slow connection, or lost a few seconds
+// moving on to the book's next audio file, stayed behind until someone pressed
+// something. So every `every` the server tells each playing room where its
+// clock says the book is (`Sync`), and a page more than 2.5 s off seeks there
+// (client/src/composables/useSyncEngine.js).
+
+/// Runs for the life of the server: one `Sync` round every `every`. Zero
+/// turns drift correction off.
+pub async fn run_sync_ticker(rooms: RoomMap, every: Duration) {
+    if every.is_zero() {
+        return;
+    }
+    let mut tick = tokio::time::interval(every);
+    // After a stall, carry on from now rather than firing the missed rounds at once.
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await; // the first tick is immediate; start one interval in
+    loop {
+        tick.tick().await;
+        sync_rooms(&rooms).await;
+    }
+}
+
+/// One round: every room that is playing sends its position to the people in it.
+pub async fn sync_rooms(rooms: &RoomMap) {
+    // Copy the room handles out first, so no map lock is held while waiting on a room.
+    let all: Vec<Arc<Mutex<Room>>> = rooms.iter().map(|r| r.value().clone()).collect();
+    for arc in all {
+        let room = arc.lock().await;
+        // Not while paused or waiting for everyone to buffer (a ready check
+        // leaves `playing` false): there is no clock to follow then.
+        if room.closed || !room.playing {
+            continue;
+        }
+        room.broadcast(&ServerMessage::Sync { position: room.estimated_position() });
+    }
 }
 
 #[cfg(test)]
@@ -877,5 +917,112 @@ mod tests {
 
         let msg = host_rx.recv().await.unwrap();
         assert!(matches!(msg, ServerMessage::ParticipantLeft { name } if name == "Bob"));
+    }
+
+    // --- Drift correction: a playing room tells everyone where it is ---
+
+    fn sync_positions(msgs: &[ServerMessage]) -> Vec<f64> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                ServerMessage::Sync { position } => Some(*position),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_playing_room_sends_everyone_its_position() {
+        let rooms = new_room_map();
+        let (alice_id, mut alice_rx, bob_id, mut bob_rx) = alice_and_bob(&rooms).await;
+        start_playing(&rooms, &[alice_id, bob_id]).await; // plays from 10.0
+        drain(&mut alice_rx);
+        drain(&mut bob_rx);
+
+        sync_rooms(&rooms).await;
+
+        for rx in [&mut alice_rx, &mut bob_rx] {
+            let got = sync_positions(&drain(rx));
+            assert_eq!(got.len(), 1, "{got:?}");
+            // The room's clock, which has run for a moment since 10.0.
+            assert!((10.0..11.0).contains(&got[0]), "{got:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_position_follows_seeks_and_speed() {
+        let rooms = new_room_map();
+        let (alice_id, mut alice_rx, bob_id, mut bob_rx) = alice_and_bob(&rooms).await;
+        start_playing(&rooms, &[alice_id, bob_id]).await;
+        handle_seek(&rooms, "testroom", bob_id, 500.0).await;
+        handle_speed(&rooms, "testroom", alice_id, 2.0).await; // host only
+        drain(&mut alice_rx);
+
+        sync_rooms(&rooms).await;
+
+        let got = sync_positions(&drain(&mut alice_rx));
+        assert!(got.len() == 1 && (500.0..501.0).contains(&got[0]), "{got:?}");
+        assert_eq!(room_of(&rooms, "testroom").await.lock().await.speed, 2.0);
+        drain(&mut bob_rx);
+    }
+
+    #[tokio::test]
+    async fn paused_rooms_and_rooms_waiting_to_start_send_nothing() {
+        let rooms = new_room_map();
+        let (alice_id, mut alice_rx, bob_id, mut bob_rx) = alice_and_bob(&rooms).await;
+
+        // Never started.
+        sync_rooms(&rooms).await;
+        // Play pressed, but Bob hasn't buffered yet: no clock to follow.
+        handle_play_intent(&rooms, "testroom", alice_id, 10.0).await;
+        handle_ready(&rooms, "testroom", alice_id).await;
+        sync_rooms(&rooms).await;
+        handle_ready(&rooms, "testroom", bob_id).await;
+        handle_pause(&rooms, "testroom", alice_id, 20.0).await;
+        sync_rooms(&rooms).await; // paused again
+
+        assert!(sync_positions(&drain(&mut alice_rx)).is_empty());
+        assert!(sync_positions(&drain(&mut bob_rx)).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_away_seat_gets_no_sync() {
+        let rooms = new_room_map();
+        let (alice_id, mut alice_rx, bob_id, mut bob_rx) = alice_and_bob(&rooms).await;
+        start_playing(&rooms, &[alice_id, bob_id]).await;
+        disconnect(&rooms, "testroom", bob_id, HOLDS).await;
+        drain(&mut alice_rx);
+        drain(&mut bob_rx);
+
+        sync_rooms(&rooms).await;
+
+        assert_eq!(sync_positions(&drain(&mut alice_rx)).len(), 1);
+        assert!(drain(&mut bob_rx).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_ticker_sends_a_round_every_interval() {
+        let rooms = new_room_map();
+        let (alice_id, mut alice_rx, bob_id, _bob_rx) = alice_and_bob(&rooms).await;
+        start_playing(&rooms, &[alice_id, bob_id]).await;
+        drain(&mut alice_rx);
+        tokio::spawn(run_sync_ticker(rooms.clone(), Duration::from_secs(10)));
+
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        assert!(sync_positions(&drain(&mut alice_rx)).is_empty(), "not before the first interval");
+        tokio::time::sleep(Duration::from_secs(22)).await; // to t = 31 s
+        assert_eq!(sync_positions(&drain(&mut alice_rx)).len(), 3, "at 10, 20 and 30 s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_zero_interval_turns_it_off() {
+        let rooms = new_room_map();
+        let (alice_id, mut alice_rx, bob_id, _bob_rx) = alice_and_bob(&rooms).await;
+        start_playing(&rooms, &[alice_id, bob_id]).await;
+        drain(&mut alice_rx);
+
+        // Returns at once instead of running forever.
+        run_sync_ticker(rooms.clone(), Duration::ZERO).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(drain(&mut alice_rx).is_empty());
     }
 }

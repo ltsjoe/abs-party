@@ -44,7 +44,9 @@
               ✅ Bookmark saved at your previous position — you can restore it from the ABS bookmarks panel.
             </template>
           </div>
-          <div v-if="preparing" class="status">{{ waitingForHost ? 'Waiting for the host to open the room…' : 'Opening playback session…' }}</div>
+          <!-- Back in the room after a drop, but Audiobookshelf didn't answer: asking again -->
+          <div v-if="absUnavailable && !preparing" class="notice warn">{{ absUnavailable }} Trying again…</div>
+          <div v-if="preparing" class="status">{{ waitingForHost ? 'Waiting for the host to open the room…' : absUnavailable ? `${absUnavailable} Trying again…` : 'Opening playback session…' }}</div>
 
           <div v-else class="player">
             <!-- Cover -->
@@ -198,6 +200,13 @@ const replacedHere = ref(false)
 const waitingForHost = ref(false)
 const JOIN_RETRY_MS = 5000
 let joinRetryTimer = null
+// The server couldn't ask Audiobookshelf about our sign-in ('unavailable'):
+// a blip on the server's side, so this page asks again, waiting a bit longer
+// each time. Holds the message to show while it does; '' otherwise.
+const absUnavailable = ref('')
+const UNAVAILABLE_RETRY_MS = [5000, 10000, 20000, 30000] // then every 30 s
+let unavailableRetries = 0
+let unavailableTimer = null
 const preparing = ref(true)
 const bookmarkSaved = ref(false)
 const buffering = ref(false)
@@ -225,6 +234,7 @@ watchEffect(() => {
 onUnmounted(() => {
   document.title = previousTitle
   clearTimeout(joinRetryTimer)
+  clearTimeout(unavailableTimer)
   document.removeEventListener('visibilitychange', retryJoinWhenVisible)
 })
 
@@ -251,6 +261,9 @@ watch(connected, (val, old) => {
   if (leaving || fatalError.value || replacedHere.value) return
   if (old && !val) {
     participants.value = []
+    // A pending "ask again" is moot: the reconnect asks by itself.
+    clearTimeout(unavailableTimer)
+    unavailableTimer = null
     addEvent('Connection lost — reconnecting…', 'alert')
     playAlert()
   } else if (!old && val) {
@@ -294,27 +307,16 @@ onMounted(async () => {
     return
   }
 
-  if (isHostMode) {
-    send({
-      type: 'create_room',
-      room_id: roomId.value,
-      abs_token: auth.token,
-      item_id: route.query.itemId,
-      item_title: route.query.title,
-      item_author: route.query.author,
-      library_id: route.query.libraryId,
-      episode_id: route.query.episodeId || null,
-    })
-  } else {
-    send({
-      type: 'join',
-      room_id: roomId.value,
-      abs_token: auth.token,
-    })
-  }
+  send(joinMessage())
 })
 
+// Any of these answers a join or create_room, so a pending "ask again" after
+// 'unavailable' is done with.
+const JOIN_ANSWERS = ['room_state', 'room_not_found', 'auth_failed', 'error', 'replaced']
+
 async function handleMessage(msg) {
+  if (JOIN_ANSWERS.includes(msg.type)) clearUnavailable()
+
   if (msg.type === 'room_state') {
     waitingForHost.value = false
     clearTimeout(joinRetryTimer)
@@ -322,6 +324,10 @@ async function handleMessage(msg) {
     roomState.position = msg.position
     roomState.playing = msg.playing
     roomState.speed = msg.speed
+    // Play at the room's speed. This page only heard 'speed' messages sent
+    // while it was connected, so one that joined or came back after the host
+    // chose 1.5x played at 1x and fell further behind every second.
+    if (Number.isFinite(msg.speed) && msg.speed > 0) player.setSpeed(msg.speed)
     participants.value = msg.participants
 
     const me = participants.value.find(p => p.name === displayName.value)
@@ -406,6 +412,18 @@ async function handleMessage(msg) {
     signInExpired()
     return
   }
+  if (msg.type === 'unavailable') {
+    // The server couldn't ask Audiobookshelf whether our sign-in is good (it
+    // was down, slow, or its name didn't resolve for a moment). Nothing is
+    // wrong with this page or the sign-in: keep both and ask again. This used
+    // to arrive as an 'error', which ends the page, so a phone rejoining after
+    // a drop during a one-minute DNS hiccup stayed out for good.
+    const text = msg.message || 'Audiobookshelf could not be reached.'
+    if (!absUnavailable.value) addEvent(`${text} Trying again…`, 'alert')
+    absUnavailable.value = text
+    scheduleUnavailableRetry()
+    return
+  }
   if (msg.type === 'error') {
     fatalError.value = msg.message
     // No reconnecting behind the error screen: that used to rejoin quietly
@@ -471,6 +489,28 @@ function retryJoinWhenVisible() {
   if (waitingForHost.value && document.visibilityState === 'visible') rejoinRoom()
 }
 
+// Ask again after 'unavailable', waiting longer each time. Unlike waiting for
+// the host, this goes on with the screen off: this page was in the room (or
+// on its way in) a moment ago, so it is the one being listened to.
+function scheduleUnavailableRetry() {
+  clearTimeout(unavailableTimer)
+  const wait = UNAVAILABLE_RETRY_MS[Math.min(unavailableRetries, UNAVAILABLE_RETRY_MS.length - 1)]
+  unavailableRetries++
+  unavailableTimer = setTimeout(() => {
+    unavailableTimer = null
+    if (leaving || fatalError.value || replacedHere.value) return
+    // Not connected: the reconnect asks again by itself.
+    if (connected.value) rejoinRoom()
+  }, wait)
+}
+
+function clearUnavailable() {
+  clearTimeout(unavailableTimer)
+  unavailableTimer = null
+  unavailableRetries = 0
+  absUnavailable.value = ''
+}
+
 // Alone in the room after a reconnect: make the room match this page.
 function leadRoom() {
   const pos = player.currentTime.value
@@ -491,19 +531,25 @@ function reload() {
 }
 
 function rejoinRoom() {
-  if (isHostMode && roomState.item?.id) {
-    send({
-      type: 'create_room',
-      room_id: roomId.value,
-      abs_token: auth.token,
-      item_id: roomState.item.id,
-      item_title: roomState.item.title,
-      item_author: roomState.item.author,
-      library_id: roomState.item.library_id,
-      episode_id: roomState.item.episode_id || null,
-    })
-  } else if (roomId.value) {
-    send({ type: 'join', room_id: roomId.value, abs_token: auth.token })
+  send(joinMessage())
+}
+
+// The message that puts this page in the room: the host's page (re)opens it,
+// a guest's joins. Until the room's state has arrived, the host's details come
+// from the link that opened this page. (Before, a host page asking again at
+// that point sent a plain join, and then waited for a host: itself.)
+function joinMessage() {
+  if (!isHostMode) return { type: 'join', room_id: roomId.value, abs_token: auth.token }
+  const it = roomState.item
+  return {
+    type: 'create_room',
+    room_id: roomId.value,
+    abs_token: auth.token,
+    item_id: it ? it.id : route.query.itemId,
+    item_title: it ? it.title : route.query.title,
+    item_author: it ? it.author : route.query.author,
+    library_id: it ? it.library_id : route.query.libraryId,
+    episode_id: (it ? it.episode_id : route.query.episodeId) || null,
   }
 }
 
@@ -657,6 +703,7 @@ function fmt(s) {
 .sidebar { width: 220px; border-left: 1px solid #0f3460; padding: 1rem; overflow-y: auto; background: #16213e; }
 
 .notice { background: #00b894; color: #fff; border-radius: 8px; padding: 0.75rem 1rem; margin-bottom: 1rem; font-size: 0.85rem; max-width: 500px; }
+.notice.warn { background: #e17055; }
 .status { color: #888; margin: 3rem 0; }
 
 .player { display: flex; flex-direction: column; align-items: center; gap: 1.5rem; width: 100%; max-width: 500px; }

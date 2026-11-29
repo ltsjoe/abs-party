@@ -106,7 +106,15 @@ pub enum ServerMessage {
     HostChanged {
         name: String,
     },
+    /// Something the page can't recover from by asking again (a bad id, a
+    /// malformed message). The page shows it and stops.
     Error {
+        message: String,
+    },
+    /// Audiobookshelf couldn't be asked whether the sign-in is good (it was
+    /// down, slow, or its name didn't resolve). Nothing is wrong with the
+    /// page or the sign-in, so the page says so and asks again shortly.
+    Unavailable {
         message: String,
     },
     /// ABS refused the browser's token (it expired, or was deleted). The page

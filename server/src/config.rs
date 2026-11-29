@@ -20,6 +20,20 @@ pub struct Config {
     pub saml: Option<SamlConfig>,
     /// How long dropped seats and empty rooms are kept.
     pub holds: Holds,
+    /// How often a playing room tells everyone where it is, so a phone that
+    /// fell behind or ran ahead catches up (SYNC_INTERVAL_SECS). Zero: never,
+    /// as before (a drift then lasts until someone pauses, plays or seeks).
+    pub sync_every: Duration,
+}
+
+/// Default for SYNC_INTERVAL_SECS. The page only corrects drift above 2.5 s,
+/// so every 10 s keeps two phones within a few seconds for a few bytes.
+pub const DEFAULT_SYNC_SECS: u64 = 10;
+
+fn sync_every_from_env() -> Duration {
+    env::var("SYNC_INTERVAL_SECS")
+        .map(|v| Duration::from_secs(v.parse().expect("SYNC_INTERVAL_SECS must be a whole number")))
+        .unwrap_or(Duration::from_secs(DEFAULT_SYNC_SECS))
 }
 
 /// How long the server holds on when connections drop. Phones close their
@@ -187,6 +201,7 @@ impl Config {
             local_login,
             saml,
             holds: Holds::from_env(),
+            sync_every: sync_every_from_env(),
         }
     }
 
@@ -202,6 +217,7 @@ impl Config {
             local_login: true,
             saml: None,
             holds: Holds::default(),
+            sync_every: Duration::from_secs(DEFAULT_SYNC_SECS),
         }
     }
 }

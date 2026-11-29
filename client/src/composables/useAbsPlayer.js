@@ -180,6 +180,11 @@ export function useAbsPlayer(absBase) {
   }
 
   function setSpeed(rate) {
+    // Loading a file (the next one of a multi-file book) resets playbackRate
+    // to defaultPlaybackRate, so set both: with only playbackRate, a room at
+    // 1.5x dropped back to 1x at every file change and fell behind.
+    // https://html.spec.whatwg.org/multipage/media.html#media-element-load-algorithm
+    audio.defaultPlaybackRate = rate
     audio.playbackRate = rate
   }
 

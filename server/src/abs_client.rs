@@ -11,6 +11,9 @@ pub fn is_auth_refusal(err: &anyhow::Error) -> bool {
         .is_some_and(|s| s == reqwest::StatusCode::UNAUTHORIZED || s == reqwest::StatusCode::FORBIDDEN)
 }
 
+/// How long a token check may take (see `AbsClient::me`).
+pub const ME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub struct AbsClient {
     client: Client,
     base_url: String,
@@ -43,10 +46,15 @@ impl AbsClient {
         Ok(resp)
     }
 
+    /// Who the token belongs to. Every join and rejoin waits on this, and the
+    /// connection answers no pings meanwhile, so it gives up after
+    /// `ME_TIMEOUT` rather than hang: the page then hears `unavailable` and
+    /// asks again, well before its own 15 s dead-connection check fires.
     pub async fn me(&self, token: &str) -> Result<AbsMeResponse> {
         let resp = self
             .client
             .get(format!("{}/api/me", self.base_url))
+            .timeout(ME_TIMEOUT)
             .bearer_auth(token)
             .send()
             .await?

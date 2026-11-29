@@ -76,6 +76,7 @@ const item = { id: 'item1', library_id: 'lib1', episode_id: null, title: 'Book',
 function state({ participants, position = 0, playing = false }) {
   return { type: 'room_state', room_id: 'abcd1234', item, position, playing, speed: 1, participants }
 }
+const UNAVAILABLE = { type: 'unavailable', message: 'Audiobookshelf could not be reached.' }
 const joe = (extra = {}) => ({ name: 'joe', is_host: true, away: false, ...extra })
 const rebecca = (extra = {}) => ({ name: 'rebecca', is_host: false, away: false, ...extra })
 
@@ -176,13 +177,101 @@ describe('Room page', () => {
 
   it('an error screen does not rejoin in the background', async () => {
     const wrapper = await mountRoom()
-    last().receive({ type: 'error', message: 'Audiobookshelf could not be reached.' })
+    last().receive({ type: 'error', message: 'Invalid item or episode id' })
     await settle()
 
-    expect(wrapper.text()).toContain('Audiobookshelf could not be reached.')
+    expect(wrapper.text()).toContain('Invalid item or episode id')
     vi.advanceTimersByTime(60000)
     expect(FakeWebSocket.all).toHaveLength(1)
     expect(last().readyState).toBe(FakeWebSocket.CLOSED)
+  })
+
+  // --- Audiobookshelf briefly unreachable from the server ('unavailable') ---
+
+  it('Audiobookshelf briefly unreachable: says so and asks again until it gets in', async () => {
+    const wrapper = await mountRoom()
+    last().receive(UNAVAILABLE)
+    await settle()
+    expect(wrapper.find('.fatal').exists()).toBe(false)
+    expect(wrapper.find('.status').text()).toBe('Audiobookshelf could not be reached. Trying again…')
+
+    vi.advanceTimersByTime(5000)
+    expect(last().types()).toEqual(['join', 'join'])
+    last().receive(UNAVAILABLE)
+    await settle()
+    vi.advanceTimersByTime(9999)
+    expect(last().types()).toEqual(['join', 'join']) // waits longer the second time
+    vi.advanceTimersByTime(1)
+    expect(last().types()).toEqual(['join', 'join', 'join'])
+
+    last().receive(state({ participants: [joe(), rebecca()] }))
+    await settle()
+    expect(h.player.open).toHaveBeenCalled()
+    expect(wrapper.find('.notice.warn').exists()).toBe(false)
+    vi.advanceTimersByTime(60000)
+    expect(last().types()).toEqual(['join', 'join', 'join']) // no more asking once in
+    expect(FakeWebSocket.all).toHaveLength(1) // on the same connection throughout
+  })
+
+  it('back after a drop while Audiobookshelf is unreachable: stays on the page and gets back in', async () => {
+    const wrapper = await mountRoom()
+    last().receive(state({ participants: [joe(), rebecca()] }))
+    await settle()
+    last().drop()
+    await settle()
+    vi.advanceTimersByTime(3000)
+    last().accept()
+    await settle()
+    expect(last().types()).toEqual(['join'])
+
+    last().receive(UNAVAILABLE)
+    await settle()
+    expect(wrapper.find('.notice.warn').text()).toBe('Audiobookshelf could not be reached. Trying again…')
+    vi.advanceTimersByTime(5000)
+    expect(last().types()).toEqual(['join', 'join'])
+
+    h.player.seekTo.mockClear()
+    last().receive(state({ participants: [joe(), rebecca()], position: 300, playing: true }))
+    await settle()
+    expect(h.player.seekTo).toHaveBeenCalledWith(300)
+    expect(h.player.play).toHaveBeenCalled()
+    expect(wrapper.find('.notice.warn').exists()).toBe(false)
+  })
+
+  it('a drop while waiting to ask again: the reconnect asks, and only once', async () => {
+    await mountRoom()
+    last().receive(UNAVAILABLE)
+    await settle()
+    last().drop()
+    await settle()
+    vi.advanceTimersByTime(3000)
+    last().accept()
+    await settle()
+    vi.advanceTimersByTime(30000)
+    expect(last().types()).toEqual(['join'])
+  })
+
+  it('the host opening a room while Audiobookshelf is unreachable asks to open it again, not to join', async () => {
+    const query = { host: 'true', itemId: 'item1', title: 'Book', author: 'Author', libraryId: 'lib1' }
+    await mountRoom({ username: 'joe', query })
+    last().receive(UNAVAILABLE)
+    await settle()
+
+    vi.advanceTimersByTime(5000)
+    expect(last().types()).toEqual(['create_room', 'create_room'])
+    expect(last().sent.filter((m) => m.type === 'create_room')[1]).toEqual({
+      type: 'create_room', room_id: 'abcd1234', abs_token: 'tok',
+      item_id: 'item1', item_title: 'Book', item_author: 'Author', library_id: 'lib1', episode_id: null,
+    })
+  })
+
+  // --- Speed ---
+
+  it('joining a room that plays faster plays at its speed', async () => {
+    await mountRoom()
+    last().receive({ ...state({ participants: [joe(), rebecca()], playing: true }), speed: 1.5 })
+    await settle()
+    expect(h.player.setSpeed).toHaveBeenCalledWith(1.5)
   })
 
   it('back after a drop with others there: follows the room', async () => {

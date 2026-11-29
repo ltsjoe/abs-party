@@ -57,8 +57,14 @@ pub fn build_app(config: Config) -> Router {
 }
 
 pub fn build_app_with_saml(config: Config, saml: Option<Arc<Saml>>) -> Router {
+    build_app_with_rooms(config, saml, new_room_map())
+}
+
+/// The app on a room map the caller keeps too (`run` hands the same map to the
+/// drift-correction ticker).
+pub fn build_app_with_rooms(config: Config, saml: Option<Arc<Saml>>, rooms: RoomMap) -> Router {
     let state = AppState {
-        rooms: new_room_map(),
+        rooms,
         abs: Arc::new(AbsClient::new(config.abs_base_url.clone())),
         config: config.clone(),
         saml,
@@ -115,12 +121,16 @@ pub async fn run() {
         None => None,
     };
     let holds = config.holds;
-    let app = build_app_with_saml(config, saml);
+    let sync_every = config.sync_every;
+    let rooms = new_room_map();
+    tokio::spawn(hub::run_sync_ticker(rooms.clone(), sync_every));
+    let app = build_app_with_rooms(config, saml, rooms);
 
     tracing::info!(
-        "abs-party listening on {bind}; dropped seats kept {} s, empty rooms {} min",
+        "abs-party listening on {bind}; dropped seats kept {} s, empty rooms {} min, drift check every {} s (0 = off)",
         holds.seat.as_secs(),
-        holds.room.as_secs() / 60
+        holds.room.as_secs() / 60,
+        sync_every.as_secs()
     );
     let listener = tokio::net::TcpListener::bind(&bind)
         .await

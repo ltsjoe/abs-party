@@ -166,8 +166,10 @@ async fn leave_other_room(state: &AppState, current_room: &mut Option<String>, n
 
 /// Asks ABS who the token belongs to. On failure, returns the message to send:
 /// `auth_failed` when ABS refused the token (the page then asks the person to sign
-/// in again), a plain `error` when ABS could not be asked at all (the sign-in may
-/// be fine, so the page must not throw it away).
+/// in again), `unavailable` when ABS could not be asked at all (the sign-in may be
+/// fine, so the page keeps it and asks again). That used to be a plain `error`,
+/// which the page treats as final: a one-minute DNS hiccup on the server then
+/// left a phone that was rejoining after a drop on an error screen for good.
 async fn validate_token(
     abs: &Arc<AbsClient>,
     token: &str,
@@ -183,9 +185,10 @@ async fn validate_token(
             }
         } else {
             tracing::warn!("Checking a token with ABS failed: {e:#}");
-            ServerMessage::Error {
-                message: "Audiobookshelf could not be reached. Try again in a minute.".into(),
+            ServerMessage::Unavailable {
+                message: "Audiobookshelf could not be reached.".into(),
             }
         }
     })
 }
+

@@ -62,6 +62,14 @@ Phones close the connection whenever the browser goes to the background, for exa
 
 The page reconnects when you come back to it, and it opens a fresh connection when the old one stops answering pings for 15 seconds. That happens when a phone moves between Wi-Fi and mobile data and the browser hasn't noticed the old connection is dead.
 
+If Audiobookshelf can't be reached for a moment when a page joins or comes back (it's restarting, or the server's DNS hiccups), the page says "Audiobookshelf could not be reached. Trying again…" and asks again after 5, 10, 20, then every 30 seconds, until it gets in. Your sign-in is kept. The server gives each of those checks 10 seconds before it counts Audiobookshelf as unreachable.
+
+## Staying in step
+
+Play, pause and seek line everyone up. To keep them lined up, the server tells every playing room where its clock says the book is, every 10 seconds (`SYNC_INTERVAL_SECS`). A page more than 2.5 seconds off seeks there and notes "Desync detected — correcting…". That catches a phone that stalled on a slow connection or lost time moving on to the book's next audio file. A page whose audio is paused (between two files, at the end of the book, or paused from the phone's lock screen) is left alone.
+
+A page that joins or comes back plays at the room's speed, and keeps it across a multi-file book's file changes.
+
 
 ## Security notes
 
@@ -84,6 +92,7 @@ Display names are taken from the ABS username and cannot be overridden. A room h
 | `RUST_LOG` | no | -- | Log filter (e.g. `abs_party=info`) |
 | `SEAT_HOLD_SECS` | no | `120` | How long a dropped connection's seat is held for the person to come back. `0`: a dropped connection leaves the room at once. |
 | `ROOM_HOLD_MINUTES` | no | `30` | How long a room nobody is in is kept before it closes. `0`: it closes as soon as it is empty. |
+| `SYNC_INTERVAL_SECS` | no | `10` | How often a playing room sends everyone its position, so pages that drifted catch up (see *Staying in step*). `0`: never. |
 | `BYPASS_AUTH` | no | `0` | Set to `1` to skip ABS token validation. Never use in production. |
 | `LOCAL_LOGIN` | no | `1` | Set to `0` to turn off the ABS username/password and API key sign-in. Needs SAML configured. |
 | `SAML_IDP_METADATA_URL` / `SAML_IDP_METADATA_FILE` | no | -- | IdP metadata. Setting either one turns on SAML sign-in (see below). |
