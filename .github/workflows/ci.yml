@@ -41,6 +41,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: server
+      # SAML (samael) links libxml2 and xmlsec1 and generates its bindings with libclang;
+      # the runner image has none of them (same list as the Dockerfile)
+      - run: >-
+          sudo apt-get update &&
+          sudo apt-get install -y --no-install-recommends
+          pkg-config clang libclang-dev libxml2-dev libxmlsec1-dev libssl-dev libltdl-dev
       - run: cargo test --locked
 
   client-tests:
